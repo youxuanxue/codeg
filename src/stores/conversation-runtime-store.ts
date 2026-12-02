@@ -108,12 +108,9 @@ export interface BackgroundOverlayEntry {
 }
 
 /**
- * A settled async sub-agent whose launch card couldn't be flipped yet because
- * its launching turn hasn't been promoted into `localTurns` (the dominant case:
- * with #870 holding the turn open, the task settles seconds BEFORE the turn
- * completes, so at settle time the launch tool call is still in `liveMessage`,
- * un-patchable). Queued by `RESOLVE_BACKGROUND_TASK`, drained by `COMPLETE_TURN`
- * once promotion surfaces the tool_result block. Matched by `toolUseId`.
+ * A settlement retained until the launch turn is promoted. The timeline
+ * projects it onto the live card without mutating the connection's wire
+ * snapshot. COMPLETE_TURN applies it to the promoted copy and consumes it.
  */
 export interface PendingBackgroundSettlement {
   toolUseId: string
@@ -182,9 +179,7 @@ export interface ConversationRuntimeSession {
   // catches up, so overlay and persisted copies never coexist in the timeline.
   backgroundTurns: BackgroundOverlayEntry[]
 
-  // Settled async sub-agents awaiting their launch card's in-memory flip until
-  // the launching turn promotes into `localTurns` (see
-  // `PendingBackgroundSettlement`). Drained by `COMPLETE_TURN`.
+  // Launch-card updates projected onto the live timeline until promotion.
   pendingBackgroundSettlements: PendingBackgroundSettlement[]
 
   // A stopped turn's late tool-call reports that arrived while the turn was
@@ -2510,8 +2505,8 @@ function reducer(
 
       // Drain queued async-sub-agent settlements against the just-promoted
       // turns: a task that settled while this turn was still held open (#870)
-      // couldn't flip its launch card then (the tool call was in `liveMessage`,
-      // un-patchable); now it's in `promoted`. Apply each, keep the ones that
+      // was projected onto the streaming timeline, not the raw `liveMessage`.
+      // Apply each to the promoted copy and keep the ones that
       // still don't match (their launch turn belongs to a different, not-yet-
       // promoted turn — or never will, e.g. an abandoned turn — leaving the card
       // no worse off than before, and bounded to this small buffer).
@@ -2632,44 +2627,41 @@ function reducer(
       const matched =
         opt.matched || local.matched || (detailRes?.matched ?? false)
 
-      if (matched) {
-        // Found the card — flip it (if not already showing this result) and
-        // clear any stale queued copy of the same task. Both must be able to
-        // fire independently: an idempotent re-settle is `matched` but not
-        // `changed`, yet may still need to drop a queued entry.
-        const changed =
-          opt.changed || local.changed || (detailRes?.changed ?? false)
-        const withoutDup = current.pendingBackgroundSettlements.filter(
-          (p) => p.toolUseId !== action.settlement.toolUseId
+      // A refetch can also have a persisted copy of the live card. The
+      // streaming timeline wins deduplication; retain its settlement until
+      // promotion even when we updated that persisted copy.
+      const keepPending =
+        !matched ||
+        current.liveMessage?.content.some(
+          (block) =>
+            block.type === "tool_call" &&
+            block.info.tool_call_id === action.settlement.toolUseId
         )
-        const pendingChanged =
-          withoutDup.length !== current.pendingBackgroundSettlements.length
-        if (!changed && !pendingChanged) return state
-        return updateSessionInState(state, action.conversationId, (s) => ({
-          ...s,
-          optimisticTurns: opt.turns,
-          localTurns: local.turns,
-          detail:
-            detailRes && detailRes.changed && s.detail
-              ? { ...s.detail, turns: detailRes.turns }
-              : s.detail,
-          pendingBackgroundSettlements: pendingChanged
-            ? withoutDup
-            : current.pendingBackgroundSettlements,
-        }))
-      }
-
-      // Not present in any buffer yet (the #870 case: the launch tool call is
-      // still in `liveMessage`, whose blocks carry no inline tool output — see
-      // `LiveMessage`). Queue for `COMPLETE_TURN` to apply post-promotion.
-      // De-dupe by `toolUseId` so a re-settle (resumed sub-agent) replaces the
-      // queued entry instead of stacking.
-      const withoutDup = current.pendingBackgroundSettlements.filter(
+      const previous = current.pendingBackgroundSettlements
+      const withoutDup = previous.filter(
         (p) => p.toolUseId !== action.settlement.toolUseId
       )
+      const pending = keepPending
+        ? [...withoutDup, action.settlement]
+        : withoutDup.length === previous.length
+          ? previous
+          : withoutDup
+      if (
+        !opt.changed &&
+        !local.changed &&
+        !detailRes?.changed &&
+        pending === previous
+      )
+        return state
       return updateSessionInState(state, action.conversationId, (s) => ({
         ...s,
-        pendingBackgroundSettlements: [...withoutDup, action.settlement],
+        optimisticTurns: opt.turns,
+        localTurns: local.turns,
+        detail:
+          detailRes?.changed && s.detail
+            ? { ...s.detail, turns: detailRes.turns }
+            : s.detail,
+        pendingBackgroundSettlements: pending,
       }))
     }
 
@@ -4176,7 +4168,14 @@ function computeTimeline(
   if (!built || built.turns.length === 0) {
     deduped = prefix
   } else {
-    const tail: ConversationTimelineTurn[] = built.turns.map((turn, i) => ({
+    // Derive from the latest wire snapshot every time: later stream updates
+    // cannot overwrite a settled card, and promotion consumes the same marker.
+    const liveTurns = session.pendingBackgroundSettlements.reduce(
+      (turns, settlement) =>
+        applyBackgroundSettlementToTurns(turns, settlement).turns,
+      built.turns
+    )
+    const tail: ConversationTimelineTurn[] = liveTurns.map((turn, i) => ({
       key: `streaming-${conversationId}-${streamingMessage?.id ?? "unknown"}-${i}`,
       turn,
       phase: "streaming" as const,

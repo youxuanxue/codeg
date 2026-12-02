@@ -5494,7 +5494,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           //    An interim notification is no task's end (the sub-agent will
           //    notify again), so it announces nothing; it still flips its card
           //    below, to the interim result.
-          const finished = (e.settled ?? []).filter((s) => !s.interim)
+          // A folded notification belongs to the running parent turn, not the desktop.
+          const finished = (e.settled ?? []).filter(
+            (s) => !s.interim && !s.inline
+          )
           if (e.settled && e.settled.length > 0) {
             if (!quiet && finished.length > 0) {
               const nc = storeRef.current.connections.get(contextKey)
@@ -5541,7 +5544,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             //    `applyBackgroundSettlementToTurns`); entries with no
             //    `tool_use_id` (an MCP call moved to the background) are
             //    skipped. The store queues a settlement whose launch turn
-            //    hasn't promoted yet and applies it at COMPLETE_TURN.
+            //    hasn't promoted yet, for both the streaming timeline and promotion.
             const conversationId = getConversationIdByExternalIdFromStore(
               e.session_id
             )

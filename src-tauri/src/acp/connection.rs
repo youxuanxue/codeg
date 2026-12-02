@@ -18148,6 +18148,7 @@ fn opencode_settled(
         tool_use_id: Some(tool_call_id.to_string()),
         result: child.answer.take(),
         interim: false,
+        inline: false,
     }
 }
 
@@ -21703,6 +21704,7 @@ fn map_grok_subagent_notification_inner(
                     tool_use_id: Some(call_id),
                     result,
                     interim: false,
+                    inline: false,
                 }],
                 watermark: 0,
             }])
@@ -39810,6 +39812,7 @@ mod tests {
             tool_use_id: Some(OC_BG_LAUNCH.to_string()),
             result: result.map(str::to_string),
             interim: false,
+            inline: false,
         }
     }
 

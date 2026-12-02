@@ -1105,6 +1105,7 @@ mod tests {
                         // Serialized only when set: the fixed per-entry
                         // overhead must cover its key too.
                         interim: true,
+                        inline: true,
                     },
                     crate::acp::types::BackgroundSettledInfo {
                         task_id: "bipkee1pw".into(),
@@ -1113,6 +1114,7 @@ mod tests {
                         tool_use_id: None,
                         result: None,
                         interim: false,
+                        inline: false,
                     },
                 ],
                 watermark: u64::MAX,

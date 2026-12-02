@@ -1468,26 +1468,9 @@ impl WatchState {
     fn account(&mut self, value: &serde_json::Value, settled: &mut Vec<BackgroundSettledInfo>) {
         let record_type = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
         match record_type {
-            // A task that settled while a turn ran: its notification is folded
-            // into that turn (see `queued_task_notification`), and this is the
-            // usual way a background task ends. Missed, the task kept the
-            // connection exempt from the idle sweeps until its keep-alive
-            // expired. Like a `TaskOutput` collection, it only leaves the
-            // count, with no `settled` push: the agent takes the result inline,
-            // so there is nothing to announce out of turn, and the launch card
-            // gets its final state from the detail parse.
             "attachment" => {
                 if let Some(raw) = queued_task_notification(value) {
-                    if let Some(id) = capture_tag(task_notification_task_id_regex(), raw) {
-                        if task_notification_is_interim(raw) {
-                            self.keep_interim_task(&id);
-                        } else {
-                            if self.tasks.remove(&id).is_some() {
-                                tracing::info!("[bg-watch] settled task={id} folded into a turn");
-                            }
-                            self.settled_ids.insert(id);
-                        }
-                    }
+                    self.account_notification(raw, true, settled);
                 }
             }
             "user" => {
@@ -1581,57 +1564,7 @@ impl WatchState {
                     }
                 }
                 if let Some(text) = user_record_text(value) {
-                    let trimmed = text.trim_start();
-                    if trimmed.starts_with("<task-notification>") {
-                        let task_id = capture_tag(task_notification_task_id_regex(), trimmed);
-                        let status = capture_tag(task_notification_status_regex(), trimmed)
-                            .unwrap_or_else(|| "completed".into());
-                        let summary = capture_tag(task_notification_summary_regex(), trimmed)
-                            .map(|s| unescape_task_notification_text(&s));
-                        // The notification is self-contained: its `<tool-use-id>`
-                        // is the launching tool call's id and `<result>` is the
-                        // sub-agent's report. Carrying both lets the frontend flip
-                        // the launch card in-memory (rewriting its marker) with no
-                        // `refetchDetail` — see `BackgroundSettledInfo`'s doc. A
-                        // background shell's notification names its `Bash` call
-                        // as well (with no `<result>`); the frontend leaves that
-                        // card alone.
-                        let tool_use_id =
-                            capture_tag(task_notification_tool_use_id_regex(), trimmed);
-                        // Unescaped and capped as the cold-parse fold does, so
-                        // the live card matches and a pathological report can't
-                        // blow the event-stream size budget.
-                        let result =
-                            capture_tag(task_notification_result_regex(), trimmed).map(|r| {
-                                truncate_str(
-                                    &unescape_task_notification_text(&r),
-                                    BACKGROUND_RESULT_MAX_CHARS,
-                                )
-                            });
-                        if let Some(id) = task_id {
-                            // An interim notification still flips the card, to
-                            // its interim result, so the live card reads as the
-                            // detail parse does; but the task is not settled.
-                            let interim = task_notification_is_interim(trimmed);
-                            if interim {
-                                self.keep_interim_task(&id);
-                            } else {
-                                let known = self.tasks.remove(&id).is_some();
-                                self.settled_ids.insert(id.clone());
-                                tracing::info!(
-                                    "[bg-watch] settled task={id} status={status} known={known}"
-                                );
-                            }
-                            settled.push(BackgroundSettledInfo {
-                                task_id: id,
-                                status,
-                                summary,
-                                tool_use_id,
-                                result,
-                                interim,
-                            });
-                        }
-                    }
+                    self.account_notification(&text, false, settled);
                 }
             }
             "assistant" => {
@@ -1703,6 +1636,65 @@ impl WatchState {
             }
             _ => {}
         }
+    }
+
+    /// Folded reports update the same launch card as out-of-turn reports, but
+    /// were already delivered inside the turn and must not raise a banner.
+    fn account_notification(
+        &mut self,
+        text: &str,
+        inline: bool,
+        settled: &mut Vec<BackgroundSettledInfo>,
+    ) {
+        let trimmed = text.trim_start();
+        if !trimmed.starts_with("<task-notification>") {
+            return;
+        }
+        let Some(id) = capture_tag(task_notification_task_id_regex(), trimmed) else {
+            return;
+        };
+        let status = capture_tag(task_notification_status_regex(), trimmed)
+            .unwrap_or_else(|| "completed".into());
+        let summary = capture_tag(task_notification_summary_regex(), trimmed)
+            .map(|s| unescape_task_notification_text(&s));
+        // The notification is self-contained: its `<tool-use-id>`
+        // is the launching tool call's id and `<result>` is the
+        // sub-agent's report. Carrying both lets the frontend flip
+        // the launch card in-memory (rewriting its marker) with no
+        // `refetchDetail` — see `BackgroundSettledInfo`'s doc. A
+        // background shell's notification names its `Bash` call
+        // as well (with no `<result>`); the frontend leaves that
+        // card alone.
+        let tool_use_id = capture_tag(task_notification_tool_use_id_regex(), trimmed);
+        // Unescaped and capped as the cold-parse fold does, so
+        // the live card matches and a pathological report can't
+        // blow the event-stream size budget.
+        let result = capture_tag(task_notification_result_regex(), trimmed).map(|r| {
+            truncate_str(
+                &unescape_task_notification_text(&r),
+                BACKGROUND_RESULT_MAX_CHARS,
+            )
+        });
+        // An interim notification still flips the card, to
+        // its interim result, so the live card reads as the
+        // detail parse does; but the task is not settled.
+        let interim = task_notification_is_interim(trimmed);
+        if interim {
+            self.keep_interim_task(&id);
+        } else {
+            let known = self.tasks.remove(&id).is_some();
+            self.settled_ids.insert(id.clone());
+            tracing::info!("[bg-watch] settled task={id} status={status} known={known}");
+        }
+        settled.push(BackgroundSettledInfo {
+            task_id: id,
+            status,
+            summary,
+            tool_use_id,
+            result,
+            interim,
+            inline,
+        });
     }
 
     /// Classify a record against the prompt ledger and feed out-of-turn ones
@@ -3896,9 +3888,9 @@ mod tests {
     /// Real-shape notification of a task that settled while a turn ran (CLI
     /// 2.1.293): folded into that turn as a `queued_command` attachment, not a
     /// user record.
-    fn folded_notification(task_id: &str) -> String {
+    fn folded_notification(task_id: &str, tool_use_id: &str) -> String {
         let inner = format!(
-            "<task-notification>\\n<task-id>{task_id}</task-id>\\n<tool-use-id>toolu_01</tool-use-id>\\n<status>completed</status>\\n<summary>Agent \\\"Run pnpm build\\\" finished</summary>\\n<result>Build OK</result>\\n</task-notification>"
+            "<task-notification>\\n<task-id>{task_id}</task-id>\\n<tool-use-id>{tool_use_id}</tool-use-id>\\n<status>completed</status>\\n<summary>Agent \\\"Run pnpm build\\\" finished</summary>\\n<result>Build OK</result>\\n</task-notification>"
         );
         format!(
             r#"{{"type":"attachment","timestamp":"2026-07-07T03:47:00.000Z","uuid":"q-note-{task_id}","attachment":{{"type":"queued_command","prompt":"{inner}","commandMode":"task-notification","origin":{{"kind":"task-notification","producer":"session-task"}},"timestamp":"2026-07-07T03:47:00.000Z"}}}}"#
@@ -3911,7 +3903,7 @@ mod tests {
     /// but, like a `TaskOutput` collection, announces nothing: the agent takes
     /// the result inline. Nor does it start a turn.
     #[test]
-    fn a_notification_folded_into_a_turn_settles_the_count_quietly() {
+    fn folded_notifications_update_their_launch_cards_without_starting_a_turn() {
         let dir = tempfile::tempdir().unwrap();
         let path = temp_session(&dir);
         write_lines(&path, &[&agent_ack("agent1"), &bash_ack("bash1")]);
@@ -3923,14 +3915,21 @@ mod tests {
         write_lines(
             &path,
             &[
-                &folded_notification("agent1"),
-                &folded_notification("bash1"),
+                &folded_notification("agent1", "toolu_01"),
+                &folded_notification("bash1", "toolu_02"),
             ],
         );
         let (turns, outstanding, settled, _) =
             unpack(tick_prompting(&mut ws, &ledger).expect("settle event"));
         assert_eq!(outstanding, 0);
-        assert!(settled.is_empty());
+        assert_eq!(settled.len(), 2);
+        assert!(settled.iter().all(|s| s.inline && !s.interim));
+        assert_eq!(settled[0].task_id, "agent1");
+        assert_eq!(settled[0].tool_use_id.as_deref(), Some("toolu_01"));
+        assert_eq!(settled[0].status, "completed");
+        assert_eq!(settled[0].result.as_deref(), Some("Build OK"));
+        assert_eq!(settled[1].task_id, "bash1");
+        assert_eq!(settled[1].tool_use_id.as_deref(), Some("toolu_02"));
         assert!(turns.is_empty());
         assert!(matches!(ws.mode, Mode::Foreground));
         // A settled sub-agent can still be resumed and re-armed.
@@ -4039,8 +4038,12 @@ mod tests {
         let _ = tick_now(&mut ws, &ledger);
 
         write_lines(&path, &[&folded_agent_notification("q1", "agent1", true)]);
-        // Nothing to announce and the count unchanged: no event at all.
-        assert!(tick_prompting(&mut ws, &ledger).is_none());
+        let (turns, outstanding, settled, _) =
+            unpack(tick_prompting(&mut ws, &ledger).expect("inline interim report"));
+        assert!(turns.is_empty());
+        assert_eq!(outstanding, 1);
+        assert_eq!(settled.len(), 1);
+        assert!(settled[0].inline && settled[0].interim);
         assert!(ws.tasks.contains_key("agent1"));
         assert!(!ws.settled_ids.contains("agent1"));
 
