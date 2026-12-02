@@ -1329,12 +1329,7 @@ impl TaskEngine {
             LaunchMode::Fresh => None,
             LaunchMode::Retry | LaunchMode::Return { .. } | LaunchMode::Merge { .. } => {
                 match task.conversation_id {
-                    Some(conv_id) => conversation::Entity::find_by_id(conv_id)
-                        .one(&self.db.conn)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|c| c.external_id),
+                    Some(conv_id) => self.resumable_session_id(conv_id).await?,
                     None => None,
                 }
             }
@@ -6489,6 +6484,14 @@ impl TaskEngine {
         );
     }
 
+    async fn resumable_session_id(&self, conversation_id: i32) -> Result<Option<String>, String> {
+        let row = conversation::Entity::find_by_id(conversation_id)
+            .one(&self.db.conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(row.filter(|c| c.deleted_at.is_none()).and_then(|c| c.external_id))
+    }
+
     async fn conversation_status(&self, conv_id: i32) -> Option<ConversationStatus> {
         conversation::Entity::find_by_id(conv_id)
             .one(&self.db.conn)
@@ -8702,6 +8705,21 @@ mod tests {
 
         task.conversation_id = Some(41);
         assert!(matches!(launch_mode_for(&task), LaunchMode::Retry));
+    }
+
+    #[tokio::test]
+    async fn resume_skips_a_deleted_conversation_with_an_external_id() {
+        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/repo").await;
+        let id = seed_conversation(&db, folder, AgentType::Codex).await;
+        conversation_service::bind_external_id(&db.conn, id, "thread-1", &[]).await.unwrap();
+        let engine = test_engine(db);
+        assert_eq!(engine.resumable_session_id(id).await.unwrap().as_deref(), Some("thread-1"));
+
+        conversation_service::soft_delete(&engine.db.conn, id).await.unwrap();
+        assert_eq!(engine.resumable_session_id(id).await.unwrap(), None);
     }
 
     /// The sweep's row-level gate: exactly the tasks whose merge button the
