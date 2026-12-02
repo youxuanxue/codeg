@@ -258,10 +258,15 @@ mod tests {
     #[test]
     fn only_an_agent_codeg_installs_is_taken() {
         assert_eq!(installable("claude_code").unwrap(), AgentType::ClaudeCode);
+        // A release archive managed by Codeg remains installable from the CLI.
+        assert_eq!(installable("cursor").unwrap(), AgentType::Cursor);
         for (slug, code) in [
             ("claud", "unknown_agent"),
             ("custom:not-registered", "unknown_agent"),
+            ("antigravity", "not_installable"), // uses the host's agy installer
             ("kiro", "not_installable"),
+            ("trae", "not_installable"),
+            ("minimax_code", "not_installable"),
         ] {
             let err = installable(slug).unwrap_err();
             assert_eq!(err.body.error.code, code, "{slug}");

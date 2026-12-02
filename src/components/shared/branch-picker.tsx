@@ -104,14 +104,20 @@ export function BranchPicker({
   }, [folderPath])
 
   useEffect(() => {
-    if (open) void loadBranches()
+    if (!open) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loadBranches sets loading before the git fetch
+    void loadBranches()
   }, [open, loadBranches])
 
   // Drop the cached list when the folder changes so the next open refetches.
-  useEffect(() => {
+  // Adjusted during render rather than in an effect, so the previous folder's
+  // list never paints under the new folder; the initial state covers mount.
+  const [listFolderPath, setListFolderPath] = useState(folderPath)
+  if (folderPath !== listFolderPath) {
+    setListFolderPath(folderPath)
     setBranchList(null)
     setQuery("")
-  }, [folderPath])
+  }
 
   // Clear the (controlled) search on every close — mirrors the conversation
   // picker; onSelect closes via setOpen(false) without firing onOpenChange, so

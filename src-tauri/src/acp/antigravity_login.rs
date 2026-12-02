@@ -1,62 +1,16 @@
-//! Native Antigravity account operations. OAuth is completed by `agy acp
-//! --login` on the Codeg host; the retired Python server's redirect/token-file
-//! contract does not apply to the native CLI. Existing redirect endpoints are
-//! retained as explicit errors for older frontends, never aimed at the old store.
+//! Native account logout. Sign-in is performed only via `agy acp --login`
+//! in a terminal on the Codeg host.
 use crate::acp::error::AcpError;
-use serde::Serialize;
+use crate::models::agent::AgentType;
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AntigravityLoginStart {
-    pub already_signed_in: bool,
-    pub handle: Option<String>,
-    pub auth_url: Option<String>,
-    pub redirect_uri: Option<String>,
-    pub method_id: String,
-    pub expires_in_secs: u64,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AntigravityLoginOutcome {
-    pub signed_in: bool,
-    pub message: Option<String>,
-    pub retryable: bool,
-    pub credential_path: Option<String>,
-}
-fn native_login_required() -> AcpError {
-    AcpError::protocol("Native Antigravity uses the agy account store. Run `agy acp --login` in a terminal on the Codeg host (with the same --gemini-dir for a custom GEMINI_HOME), then reopen the session; or select Gemini API key in Agent Settings.")
-}
-pub async fn start(
-    _: &BTreeMap<String, String>,
-    _: &str,
-) -> Result<AntigravityLoginStart, AcpError> {
-    Err(native_login_required())
-}
-pub async fn finish(_: &str, _: &str) -> Result<AntigravityLoginOutcome, AcpError> {
-    Err(native_login_required())
-}
-pub async fn cancel(_: &str) -> Result<(), AcpError> {
-    // Native login is not started by these endpoints; an older UI's cancel
-    // has no process to end and must not affect a terminal login.
-    Ok(())
-}
-
 /// The command and environment are identical to a real session. Keys never
 /// appear in arguments or in errors. The caller quiesces live connections.
 pub async fn sign_out(runtime_env: &BTreeMap<String, String>) -> Result<(), AcpError> {
-    let binary = crate::commands::acp::resolve_system_agent_binary_for(
-        crate::models::agent::AgentType::Antigravity,
-        "agy",
-    )
-    .ok_or_else(|| {
-        AcpError::SdkNotInstalled(
-            "Google Antigravity is not installed. Please install agy in Agent Settings.".into(),
-        )
-    })?;
+    let binary = resolve_cli()?;
     let mut command = crate::process::tokio_command(&binary);
     command
         .arg("acp")
@@ -116,6 +70,23 @@ pub async fn sign_out(runtime_env: &BTreeMap<String, String>) -> Result<(), AcpE
     }
     result
 }
+fn resolve_cli() -> Result<std::path::PathBuf, AcpError> {
+    let meta = crate::acp::registry::get_agent_meta(AgentType::Antigravity);
+    let cmd = match meta.distribution {
+        crate::acp::registry::AgentDistribution::Binary { cmd, .. }
+        | crate::acp::registry::AgentDistribution::System { cmd, .. } => cmd,
+        _ => "agy",
+    };
+    crate::commands::acp::resolve_launchable_binary_for(AgentType::Antigravity, cmd)?.ok_or_else(
+        || {
+            AcpError::SdkNotInstalled(
+                "Google Antigravity CLI is not installed. Please install it in Agent Settings."
+                    .into(),
+            )
+        },
+    )
+}
+
 async fn send(
     stdin: &mut tokio::process::ChildStdin,
     id: i64,
@@ -159,18 +130,6 @@ async fn receive<R: tokio::io::AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn retired_redirect_endpoints_never_start_or_contact_the_legacy_server() {
-        let error = start(&BTreeMap::new(), "oauth-personal")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("agy acp --login"));
-        assert!(finish("old-handle", "http://attacker.invalid/")
-            .await
-            .is_err());
-        assert!(cancel("old-handle").await.is_ok());
-    }
     #[tokio::test]
     async fn account_response_skips_notifications_and_does_not_expose_upstream_errors() {
         let input = b"noise\n{\"method\":\"notification\"}\n{\"id\":2,\"result\":{}}\n";

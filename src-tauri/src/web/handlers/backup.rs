@@ -292,7 +292,7 @@ pub async fn backup_restore_stage(
     let zip = resolve_prepared_zip(&state.data_dir, &params.source_id)?;
     let (op_id, cancel) = state.workspace_transfer.register_transfer().await;
     let staged =
-        restore::stage_restore_core(&zip, &state.data_dir, &state.emitter, &op_id, &cancel).await;
+        restore::stage_restore_for_mode(&zip, &state.data_dir, &state.emitter, &op_id, &cancel, params.external_mode.unwrap_or_default()).await;
     state.workspace_transfer.finish_transfer(&op_id).await;
     let mut staged = staged?;
     // Dispatched here, not inside the engine: this is the layer that can lock

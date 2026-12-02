@@ -25,6 +25,7 @@ use crate::acp::types::{
 };
 #[cfg(feature = "tauri-runtime")]
 use crate::acp::types::{ConnectionInfo, ForkResultInfo, PromptInputBlock};
+use crate::app_error::AppCommandError;
 use crate::db::service::agent_setting_service;
 use crate::db::service::model_provider_service;
 use crate::db::AppDatabase;
@@ -200,6 +201,11 @@ pub(crate) fn apply_custom_version_to_url(
 /// [`resolve_npx_command_for`]: PATH, then `~/.local/bin`, then the current npm
 /// global prefix, then the agent vendor's own native install. The fallbacks
 /// handle GUI environments that don't inherit the user's shell PATH.
+///
+/// Qoder on Windows resolves further at launch (see [`crate::acp::qoder`]): a
+/// wrapper whose target the user overrode through Agent Settings env, or one
+/// whose CLI went missing, passes this command-existence gate and reports the
+/// specific problem at connect rather than reading as "not installed" here.
 pub(crate) async fn is_cmd_available(agent_type: AgentType, cmd: &str) -> bool {
     resolve_npx_command_for(agent_type, cmd).await.is_some()
 }
@@ -237,10 +243,50 @@ pub(crate) fn resolve_system_agent_binary(cmd: &str) -> Option<PathBuf> {
 /// app launched from Finder or the Dock. Ordered last, so a codeg-managed copy
 /// and anything genuinely on PATH still win.
 pub(crate) fn resolve_system_agent_binary_for(agent_type: AgentType, cmd: &str) -> Option<PathBuf> {
-    if let Some(path) = resolve_system_agent_binary(cmd) {
-        return Some(path);
-    }
-    resolve_system_agent_installer_binary(agent_type, cmd, &home_dir_or_default())
+    resolve_system_agent_binary_for_in(agent_type, cmd, &home_dir_or_default())
+}
+
+/// [`resolve_system_agent_binary_for`] with the home directory handed in, so the
+/// installer-directory half is testable without touching the process
+/// environment.
+fn resolve_system_agent_binary_for_in(
+    agent_type: AgentType,
+    cmd: &str,
+    home: &Path,
+) -> Option<PathBuf> {
+    // Google's CLI installer uses agy. The desktop IDE also exposes an
+    // antigravity command, so only the managed cache uses the archive name.
+    let cmd = if agent_type == AgentType::Antigravity {
+        "agy"
+    } else {
+        cmd
+    };
+    resolve_system_agent_binary(cmd)
+        .or_else(|| resolve_system_agent_installer_binary(agent_type, cmd, home))
+}
+
+/// The binary a `Binary` agent's launch would run right now, without
+/// downloading anything: codeg's best cached build first, the user's own
+/// install second — the same order, the same two candidates, and the same
+/// error handling as [`crate::acp::connection`]'s `Binary` launch branch (an
+/// unreadable cache is an error there, so it is one here too, rather than a
+/// silent fall-through to a different binary).
+///
+/// Exists for callers that spawn an agent OUTSIDE a session but must reach the
+/// same binary as a session (for example, native Antigravity logout).
+pub(crate) fn resolve_launchable_binary_for(
+    agent_type: AgentType,
+    cmd: &str,
+) -> Result<Option<PathBuf>, AcpError> {
+    let cached = if matches!(
+        registry::get_agent_meta(agent_type).distribution,
+        registry::AgentDistribution::Binary { .. }
+    ) {
+        binary_cache::find_best_cached_binary_for_agent(agent_type, cmd)?.map(|(path, _)| path)
+    } else {
+        None
+    };
+    Ok(cached.or_else(|| resolve_system_agent_binary_for(agent_type, cmd)))
 }
 
 fn resolve_system_agent_installer_binary(
@@ -840,6 +886,11 @@ async fn detect_local_version(agent_type: AgentType) -> Option<String> {
     match meta.distribution {
         registry::AgentDistribution::Npx { cmd, package, .. } => {
             let resolved = resolve_npx_command_for(agent_type, cmd).await?;
+            // A Windows Qoder dispatcher can select a native install even
+            // when a different Qoder version exists in the npm global prefix.
+            if cfg!(windows) && agent_type == AgentType::Qoder {
+                return system_probed_version(agent_type, &resolved, Some(package)).await;
+            }
             // Try `npm list -g <package_name> --json` to get the real installed version.
             let pkg_name = package_name_from_spec(package);
             let mut version = detect_npm_global_version(&pkg_name).await;
@@ -974,6 +1025,10 @@ struct AgentDiag {
     /// (NOT `resolve_npx`) is what the verdict uses for non-npx agents, so a
     /// working cached-binary / uvx agent is not misreported as node-missing.
     launchable: Option<String>,
+    /// Windows Qoder only: the program codeg starts behind the launcher
+    /// `launchable` names (see [`crate::acp::qoder`]), or why it could not be
+    /// found. Resolved with the app's env; connect applies the agent's own.
+    direct_launch: Option<Result<String, String>>,
     /// `resolve_npx_command(cmd)` — the resolution the new-session page gates on
     /// (npx agents only; `None` for binary/uvx).
     resolve_npx: Option<String>,
@@ -983,8 +1038,9 @@ struct AgentDiag {
     user_prefix_bin: Option<String>,
     /// Homebrew global bin (`/opt/homebrew/bin/<cmd>` etc.) when it exists (macOS).
     homebrew_bin: Option<String>,
-    /// Version seen by `detect_npm_global_version` (covers BOTH prefixes).
+    /// Version of the selected CLI for Windows Qoder; npm globals otherwise.
     detected_version: Option<String>,
+    direct_version_probe: bool,
     /// `agent_setting.installed_version` recorded in the DB.
     db_version: Option<String>,
     /// Set only for ACP *adapter* agents (Claude Code, Codex): the vendor CLI
@@ -1190,11 +1246,23 @@ async fn collect_agent_diag(
             diag.distribution = "npx";
             diag.package = Some(package.to_string());
             diag.node_required = node_required.map(str::to_string);
+            diag.direct_version_probe = cfg!(windows) && agent_type == AgentType::Qoder;
 
             let resolve_npx = resolve_npx_command_for(agent_type, cmd)
                 .await
                 .map(|p| p.to_string_lossy().to_string());
             diag.launchable = resolve_npx.clone();
+            // Qoder on Windows launches the program behind its wrapper (see
+            // `acp::qoder`), so the report adds that program and, for an npm
+            // install, its entry, or why it could not be found, next to the
+            // wrapper the new-session page gates on.
+            if cfg!(windows) && agent_type == AgentType::Qoder {
+                diag.direct_launch = resolve_npx.as_ref().map(|p| {
+                    crate::acp::qoder::resolve_launch(Path::new(p), &BTreeMap::new())
+                        .map(|launch| launch.describe())
+                        .map_err(|error| error.to_string())
+                });
+            }
             diag.resolve_npx = resolve_npx;
 
             diag.system_prefix_bin = npm_prefix_g.and_then(|p| {
@@ -1219,7 +1287,19 @@ async fn collect_agent_diag(
             // is killed on drop via `npm_list_version`'s `kill_on_drop`).
             diag.detected_version = tokio::time::timeout(
                 DIAG_PROBE_TIMEOUT,
-                detect_npm_global_version(&package_name_from_spec(package)),
+                async {
+                    if diag.direct_version_probe {
+                        match diag.resolve_npx.as_deref() {
+                            Some(path) => {
+                                system_probed_version(agent_type, Path::new(path), Some(package))
+                                    .await
+                            }
+                            None => None,
+                        }
+                    } else {
+                        detect_npm_global_version(&package_name_from_spec(package)).await
+                    }
+                },
             )
             .await
             .ok()
@@ -1530,6 +1610,16 @@ fn compute_verdict(inp: &DiagInputs) -> DiagnosticsVerdict {
         );
     }
 
+    // Windows Qoder: the launcher resolves, but connect starts the CLI behind
+    // it, and that could not be found (the reason is in the agent section).
+    if matches!(agent.direct_launch, Some(Err(_))) {
+        return diag_verdict(
+            DiagLevel::Fail,
+            "installed_but_unresolved",
+            "The agent is recorded as installed, but the app cannot locate its executable.",
+        );
+    }
+
     diag_verdict(
         DiagLevel::Ok,
         "ok",
@@ -1669,6 +1759,22 @@ fn build_report(
             },
             (a.distribution == "npx").then_some("this is exactly what the new-session page checks"),
         )];
+        if let Some(direct) = &a.direct_launch {
+            checks.push(match direct {
+                Ok(program) => diag_check(
+                    "program behind the launcher",
+                    program,
+                    DiagLevel::Ok,
+                    Some("what connect starts on Windows, instead of the launcher"),
+                ),
+                Err(reason) => diag_check(
+                    "program behind the launcher",
+                    reason,
+                    DiagLevel::Fail,
+                    Some("connect cannot start the CLI behind the launcher"),
+                ),
+            });
+        }
         if let Some(p) = &a.package {
             checks.push(diag_check("package", p, DiagLevel::Info, None));
         }
@@ -1709,10 +1815,18 @@ fn build_report(
                 ));
             }
             checks.push(diag_check(
-                "detect_npm_global_version",
+                if a.direct_version_probe {
+                    "selected CLI --version"
+                } else {
+                    "detect_npm_global_version"
+                },
                 a.detected_version.as_deref().unwrap_or("none"),
                 DiagLevel::Info,
-                Some("covers both prefixes — what the Settings badge uses"),
+                Some(if a.direct_version_probe {
+                    "probes the selected direct launch"
+                } else {
+                    "covers both prefixes — what the Settings badge uses"
+                }),
             ));
         }
         // Adapter agents: show the vendor CLI next to the adapter it is NOT.
@@ -2347,6 +2461,53 @@ fn probe_cache_key(
 static SYSTEM_PROBE_CACHE: std::sync::Mutex<Option<HashMap<ProbeCacheKey, ProbeCacheEntry>>> =
     std::sync::Mutex::new(None);
 
+#[derive(PartialEq, Eq, Hash)]
+struct DirectProbeKey {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+struct DirectProbeEntry {
+    /// Both the native runtime and its script can change independently.
+    files: Vec<(std::time::SystemTime, u64)>,
+    version: Option<String>,
+}
+
+static DIRECT_PROBE_CACHE: std::sync::Mutex<Option<HashMap<DirectProbeKey, DirectProbeEntry>>> =
+    std::sync::Mutex::new(None);
+
+async fn qoder_probed_version(launch: &crate::acp::qoder::QoderWindowsLaunch) -> Option<String> {
+    let key = DirectProbeKey {
+        program: launch.program.clone(),
+        args: launch.version_probe_args(),
+    };
+    let files = std::iter::once(launch.program.as_path())
+        .chain(launch.prefix_args.iter().map(Path::new))
+        .map(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            Some((metadata.modified().ok()?, metadata.len()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if let Ok(cache) = DIRECT_PROBE_CACHE.lock() {
+        if let Some(entry) = cache.as_ref().and_then(|map| map.get(&key)) {
+            if entry.files == files {
+                return entry.version.clone();
+            }
+        }
+    }
+    let version = probe_cli_version_token(&launch.program, &key.args).await;
+    if let Ok(mut cache) = DIRECT_PROBE_CACHE.lock() {
+        cache.get_or_insert_with(HashMap::new).insert(
+            key,
+            DirectProbeEntry {
+                files,
+                version: version.clone(),
+            },
+        );
+    }
+    version
+}
+
 /// First version-looking token in probe output: starts with a digit (a leading
 /// `v` is tolerated and stripped), is dotted, and is drawn from the semver /
 /// calendar-version alphabet. Whitespace tokens are additionally split on `/`
@@ -2413,7 +2574,44 @@ pub(crate) async fn system_probed_version(
     let declared_probe = agent_type
         .custom_id()
         .and_then(crate::acp::custom_registry::version_probe_of);
+    // Qoder on Windows runs the program behind its launcher, so the version is
+    // read from that exact program — resolved by the same steps the connect
+    // takes — and from nothing else: probing the wrapper or the global npm
+    // package can report an installation the launch will not start. A
+    // resolution that fails here has no version to report; the connect surfaces
+    // its specific error. The probe sees the process environment, so a
+    // per-agent `QODER_CLI_BIN` override shifts the launch only, and the
+    // recorded version stays the default installation's.
+    if cfg!(windows) && agent_type == AgentType::Qoder {
+        let Ok(launch) = crate::acp::qoder::resolve_launch(resolved_bin, &BTreeMap::new()) else {
+            return None;
+        };
+        return qoder_probed_version(&launch).await;
+    }
     system_probed_version_with(declared_probe, resolved_bin, npm_package).await
+}
+
+/// What [`system_probed_version`] last read for `resolved_bin`, while the
+/// binary is unchanged since; `None` when it has not been asked. Runs
+/// nothing: for a caller that must not start the agent's CLI.
+pub(crate) fn known_system_probed_version(
+    agent_type: AgentType,
+    resolved_bin: &std::path::Path,
+) -> Option<String> {
+    // Read through its own probe, never this cache.
+    if cfg!(windows) && agent_type == AgentType::Qoder {
+        return None;
+    }
+    let declared_probe = agent_type
+        .custom_id()
+        .and_then(crate::acp::custom_registry::version_probe_of);
+    let mtime = std::fs::metadata(resolved_bin).ok()?.modified().ok()?;
+    let key = probe_cache_key(resolved_bin, declared_probe, None);
+    let cache = SYSTEM_PROBE_CACHE.lock().ok()?;
+    match cache.as_ref()?.get(&key) {
+        Some((cached_mtime, version)) if *cached_mtime == mtime => version.clone(),
+        _ => None,
+    }
 }
 
 /// Probe order: the declared `version_probe` command wins when it yields a
@@ -3113,6 +3311,21 @@ fn load_opencode_config_text() -> Option<String> {
     (!raw.trim().is_empty()).then(|| raw.to_string())
 }
 
+/// The MCP write lock, for the settings writers below that replace a file
+/// the MCP page also edits — `mcpServers` lives in Qoder's and Gemini's
+/// `settings.json`, `[mcp_servers]` in Grok's `config.toml`, `mcp_servers`
+/// in Hermes' `config.yaml`, `mcp.servers` in OpenCode's config, and Claude
+/// Code's `settings.json` holds the `enabledPlugins` the MCP engine keeps in
+/// step. One writer at a time keeps a save here from landing in the middle
+/// of an `mcp_apply` (see `commands::mcp_engine::lock`).
+///
+/// Taken by each writer for its own read-modify-write, never around a call
+/// to another one that takes it: the lock is not re-entrant.
+fn mcp_write_lock() -> Result<crate::commands::mcp_engine::lock::McpWriteGuard, AcpError> {
+    crate::commands::mcp_engine::lock::acquire_blocking()
+        .map_err(|e| AcpError::protocol(e.to_string()))
+}
+
 /// Write the panel's OpenCode config text as is, once it parses as OpenCode
 /// would parse it (JSON with comments and trailing commas, an object at the
 /// root). Written atomically, so OpenCode never reads a half-written file.
@@ -3124,6 +3337,8 @@ fn persist_opencode_config_text(text: &str) -> Result<(), AcpError> {
     } else {
         format!("{text}\n")
     };
+    // `mcp.servers` lives in this file.
+    let _mcp_lock = mcp_write_lock()?;
     crate::acp::opencode_config::write_atomic(&resolve_opencode_config_path(), &text)
         .map_err(|e| AcpError::protocol(format!("write OpenCode config failed: {e}")))
 }
@@ -6120,7 +6335,10 @@ async fn clear_kimi_model_env(db: &AppDatabase) -> Result<(), AcpError> {
         .await
         .map_err(|e| AcpError::protocol(e.to_string()))?;
     let enabled = setting.as_ref().map(|m| m.enabled).unwrap_or(true);
-    let model_provider_id = setting.as_ref().and_then(|m| m.model_provider_id);
+    let binding = setting
+        .as_ref()
+        .map(agent_setting_service::ProviderBindingColumns::of)
+        .unwrap_or_default();
     let mut env: BTreeMap<String, String> = setting
         .and_then(|m| m.env_json)
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -6139,7 +6357,7 @@ async fn clear_kimi_model_env(db: &AppDatabase) -> Result<(), AcpError> {
         agent_setting_service::AgentSettingsUpdate {
             enabled,
             env_json: Some(env_json),
-            model_provider_id,
+            binding,
         },
     )
     .await
@@ -6846,29 +7064,6 @@ async fn antigravity_runtime_env(db: &AppDatabase) -> Result<BTreeMap<String, St
     .await;
     apply_antigravity_cli_defaults(&mut runtime_env);
     Ok(runtime_env)
-}
-
-/// Compatibility endpoint returning the native agy login instructions.
-pub(crate) async fn acp_antigravity_login_start_core(
-    db: &AppDatabase,
-    method_id: String,
-) -> Result<crate::acp::antigravity_login::AntigravityLoginStart, AcpError> {
-    let runtime_env = antigravity_runtime_env(db).await?;
-    crate::acp::antigravity_login::start(&runtime_env, method_id.trim()).await
-}
-
-/// Deliver the redirect the user's browser could not reach, completing the
-/// sign-in started by [`acp_antigravity_login_start_core`].
-pub(crate) async fn acp_antigravity_login_finish_core(
-    handle: String,
-    redirect: String,
-) -> Result<crate::acp::antigravity_login::AntigravityLoginOutcome, AcpError> {
-    crate::acp::antigravity_login::finish(handle.trim(), &redirect).await
-}
-
-/// Abandon a pending browser-free sign-in and stop its agent process.
-pub(crate) async fn acp_antigravity_login_cancel_core(handle: String) -> Result<(), AcpError> {
-    crate::acp::antigravity_login::cancel(handle.trim()).await
 }
 
 /// Log out of the shared native agy account. Refuse API-key modes, stop live
@@ -8809,7 +9004,7 @@ async fn hermes_setup_argvs() -> (Vec<String>, Vec<String>) {
         // Unreachable: Hermes is always an Npx distribution. Fall through to
         // the npx guidance with the same pinned spec so a future match-arm
         // change can't resurrect a stale recipe.
-        _ => "hermes-agent@0.23.0",
+        _ => "hermes-agent@0.23.4",
     };
     (
         hermes_npx_argv(package, &["acp", "--setup"]),
@@ -9132,6 +9327,8 @@ pub(crate) fn acp_update_hermes_config_core(
     let home = hermes_home_dir();
     ensure_hermes_home_secure(&home)?;
 
+    // From the read of config.yaml to its write: `mcp_servers` lives in it.
+    let _mcp_lock = mcp_write_lock()?;
     // Build + validate everything BEFORE any write, so an invalid document or a
     // crafted key never half-applies (the secret in particular).
     let config_path = hermes_config_yaml_path();
@@ -9835,6 +10032,9 @@ fn persist_agent_local_config_json(
         ));
     }
 
+    // From the read to the write: Gemini's and Qoder's `settings.json` hold
+    // `mcpServers`, Claude Code's the `enabledPlugins` the MCP engine edits.
+    let _mcp_lock = mcp_write_lock()?;
     let mut base = if path.exists() {
         match fs::read_to_string(&path)
             .ok()
@@ -10066,15 +10266,36 @@ pub(crate) fn skill_storage_spec(agent_type: AgentType) -> Option<SkillStorageSp
                 ".agents/skills",
             ],
         }),
-        // Native agy reads the same shared skill root as the legacy server.
-        // Keep installs there so existing Antigravity surfaces stay aligned.
+        // Antigravity's roots, as `agy acp` (1.5.18) loads them with the
+        // default `--app-data-dir antigravity-cli`, shared root first for installs:
+        //   home       `<GEMINI_HOME>/antigravity-cli/skills`
+        //   home       `<GEMINI_HOME>/config/skills`        ← cross-surface global
+        //   home       `~/.agents/skills`                   ← shared store
+        //   workspace  `<cwd>/.agents/skills`
+        //   workspace  `<cwd>/.agent/skills`
+        //
+        // Verified by planting one skill in each candidate: those five reach
+        // the command list `agy acp` advertises, while `<cwd>/.gemini/skills`
+        // — the standalone `agy_acp_server`'s workspace root, where codeg used
+        // to install — is NOT read by the CLI, so installing there would write
+        // skills the agent never loads.
+        //
+        // The two Gemini-home roots follow the resolved `GEMINI_HOME`, the
+        // same tree `--gemini-dir` hands the CLI.
+        //
+        // `SkillDirectoryOnly`: the CLI's loader is opaque here, and the
+        // directory bundle (`<id>/SKILL.md`) is the shape every agent
+        // supports, so codeg installs that rather than guessing at a flat
+        // `<id>.md` the agent may never load.
         AgentType::Antigravity => Some(SkillStorageSpec {
             kind: SkillStorageKind::SkillDirectoryOnly,
             global_dirs: vec![
-                crate::parsers::antigravity::resolve_antigravity_shared_config_dir().join("skills"),
+                crate::parsers::antigravity::resolve_antigravity_shared_config_dir()
+                    .join("skills"),
                 crate::parsers::antigravity::resolve_antigravity_cli_dir().join("skills"),
+                home_dir_or_default().join(".agents").join("skills"),
             ],
-            project_rel_dirs: vec![".gemini/skills", ".agents/skills"],
+            project_rel_dirs: vec![".agents/skills", ".agent/skills"],
         }),
         // Kiro's default agent resources are
         // `skill://.kiro/skills/*/SKILL.md` (workspace) and
@@ -10343,17 +10564,6 @@ fn project_skill_bases(agent_type: AgentType, workspace: &str) -> Vec<PathBuf> {
     }
 }
 
-pub(crate) fn preferred_scope_skill_dir(
-    agent_type: AgentType,
-    scope: AgentSkillScope,
-    workspace_path: Option<&str>,
-) -> Result<PathBuf, AcpError> {
-    let dirs = scoped_skill_dirs(agent_type, scope, workspace_path)?;
-    dirs.into_iter()
-        .next()
-        .ok_or_else(|| AcpError::protocol("no skill directory resolved for this agent"))
-}
-
 fn is_markdown_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -10449,6 +10659,13 @@ pub(crate) fn build_skill_item(
         path: path.to_string_lossy().to_string(),
         description,
         read_only: false,
+        // Filled in by `crate::skills::world::annotate_items` where a listing
+        // is served.
+        link_target: None,
+        owner: crate::acp::types::AgentSkillOwner::Agent,
+        pack: None,
+        codeg_copy: false,
+        plugin: None,
     }
 }
 
@@ -10456,7 +10673,7 @@ pub(crate) fn build_skill_item(
 /// (imagegen, skill-creator, etc.). We scan that directory so users see
 /// these in the `$` autocomplete and the Skills settings list — but any
 /// write to those files would clobber the CLI's own assets.
-fn is_read_only_skill_path(agent_type: AgentType, skill_path: &Path) -> bool {
+pub(crate) fn is_read_only_skill_path(agent_type: AgentType, skill_path: &Path) -> bool {
     let ro_root = match agent_type {
         AgentType::Codex => codex_home_dir().join("skills").join(".system"),
         // Cursor's bundled builtin skills; the CLI restores them on update,
@@ -10836,6 +11053,8 @@ fn persist_qoder_settings(text: &str) -> Result<(), AcpError> {
         fs::create_dir_all(parent)
             .map_err(|e| AcpError::protocol(format!("create qoder config dir failed: {e}")))?;
     }
+    // `mcpServers` lives in this file.
+    let _mcp_lock = mcp_write_lock()?;
     fs::write(&path, format!("{text}\n"))
         .map_err(|e| AcpError::protocol(format!("write qoder settings failed: {e}")))
 }
@@ -11356,8 +11575,12 @@ fn agent_env_keys(agent_type: AgentType) -> (&'static str, &'static str, &'stati
         // `llm-deepseek` adapter through the launch-environment snapshot —
         // which, when the host installs none (deepseek-acp does not), falls
         // back to `process.env`, so codeg's launch env reaches it. It resolves
-        // per request (`config.baseURL ?? env ?? https://api.deepseek.com`),
-        // NOT at load. `DEEPSEEK_ACP_PROVIDER` is a different thing entirely —
+        // per request (`config.baseURL ?? env ?? <default>`), NOT at load. The
+        // default and the protocol moved in deepseek-acp 0.10.0: through 0.9.0
+        // OpenAI Chat Completions at `https://api.deepseek.com`, since then
+        // DeepSeek's Anthropic-compatible Messages API (`<base>/v1/messages`)
+        // at `https://api.deepseek.com/anthropic`, so a bound endpoint must
+        // serve the latter. `DEEPSEEK_ACP_PROVIDER` is a different thing entirely —
         // the provider ROUTE id (`deepseek-official`), a registry key rather
         // than a URL — so it must not ride the base-url slot, or binding a
         // model provider would write an endpoint into the route selector and
@@ -11383,10 +11606,22 @@ fn agent_env_keys(agent_type: AgentType) -> (&'static str, &'static str, &'stati
             "QODER_PERSONAL_ACCESS_TOKEN",
             "QODER_MODEL",
         ),
-        // The native CLI's Gemini-compatible endpoint and key. Model choices
-        // are reported over ACP; AGY_MODEL is an inert slot keeping the generic
-        // provider cascade away from OPENAI_* variables.
-        AgentType::Antigravity => ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY", "AGY_MODEL"),
+        // The url and key slots are a bound model provider's: `agy acp` sends
+        // every model call — the `/v1beta/models` list and `streamGenerateContent`
+        // — to `AGY_LLM_GATEWAY_URL` with `AGY_LLM_GATEWAY_API_KEY` as a Bearer
+        // token once the URL is set, ahead of a Google sign-in and with none at
+        // all (verified against 1.5.20; `acp::connection::antigravity_gateway_bound`
+        // keeps the Google credentials away from such a launch). The Google
+        // credentials themselves are the panel's, written per auth method.
+        // `AGY_ACP_DEFAULT_MODEL` is the env the server's `get_default_model_id`
+        // consults before falling back to `gemini-3.8-flash-high` (for an
+        // Agent Platform session `gemini-4-argon-high` from 1.4.1,
+        // `gemini-4-carbon-medium` from 1.5.0).
+        AgentType::Antigravity => (
+            "AGY_LLM_GATEWAY_URL",
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AGY_ACP_DEFAULT_MODEL",
+        ),
         // `CLINE_API_KEY` is not just a convenience: it is one of only two ways
         // past cline's ACP auth gate (`isSessionReady`), and the only one a BYO
         // provider can take — see [`apply_cline_launch_env`]. `CLINE_MODEL`
@@ -11544,11 +11779,10 @@ pub(crate) fn build_runtime_env_from_setting(
     let Some(raw_config_json) = local_config_json else {
         return merged;
     };
-    // OpenCode's local config is its own `opencode.json(c)`, not codeg's
-    // runtime config: its top-level `model` is OpenCode's default model, which
-    // the generic projection below would export as `OPENAI_MODEL` into every
-    // command the agent runs.
-    if agent_type == AgentType::OpenCode {
+    // OpenCode 与 Antigravity 的本地配置均为各自 CLI 的原生配置文件，而非 codeg
+    // 的通用 `AgentRuntimeConfig` 结构；跳过通用映射以避免把 CLI 自身的顶层字段
+    // （如 `model`）误导出为启动环境变量。
+    if matches!(agent_type, AgentType::OpenCode | AgentType::Antigravity) {
         return merged;
     }
     let Ok(config) = serde_json::from_str::<AgentRuntimeConfig>(raw_config_json) else {
@@ -11978,40 +12212,46 @@ fn normalize_catalog_url(value: &str) -> String {
         .to_string()
 }
 
-/// Agents that keep their own provider configuration and take no codeg model
-/// provider: MiniMax Code (its own login and providers), and OpenCode, whose
-/// providers live in its config and credential store and whose `openai`
-/// integration would otherwise pick up the bound provider's key from the
-/// `OPENAI_*` env the generic binding writes. Binding one is refused, and a
-/// binding stored earlier is ignored at launch.
-fn keeps_own_providers(agent_type: AgentType) -> bool {
-    matches!(agent_type, AgentType::MiniMaxCode | AgentType::OpenCode)
-}
-
-/// Resolve model provider credentials into runtime env vars if `model_provider_id` is set.
+/// Resolve the bound model provider's endpoint and key into runtime env vars.
+/// Only an agent that takes a codeg model provider gets them
+/// ([`crate::acp::provider_binding`]): MiniMax Code and OpenCode keep their own
+/// providers (OpenCode's `openai` integration would otherwise pick up the key
+/// from the `OPENAI_*` env), and a binding stored for one is ignored here.
 pub(crate) async fn apply_model_provider_env(
     agent_type: AgentType,
     setting: Option<&crate::db::entities::agent_setting::Model>,
     runtime_env: &mut BTreeMap<String, String>,
     conn: &sea_orm::DatabaseConnection,
 ) {
-    if keeps_own_providers(agent_type) {
+    let Some(binding) = crate::acp::provider_binding::resolve(conn, agent_type, setting).await
+    else {
         return;
-    }
-    let provider_id = match setting.and_then(|s| s.model_provider_id) {
-        Some(id) => id,
-        None => return,
-    };
-    let provider = match model_provider_service::get_by_id(conn, provider_id).await {
-        Ok(Some(p)) => p,
-        _ => return,
     };
     let (url_key, key_key, _) = agent_env_keys(agent_type);
-    if !provider.api_url.trim().is_empty() {
-        runtime_env.insert(url_key.to_string(), provider.api_url.clone());
+    if !binding.base_url.trim().is_empty() {
+        runtime_env.insert(url_key.to_string(), binding.base_url.clone());
     }
-    if !provider.api_key.trim().is_empty() {
-        runtime_env.insert(key_key.to_string(), provider.api_key.clone());
+    if !binding.api_key.trim().is_empty() {
+        runtime_env.insert(key_key.to_string(), binding.api_key.clone());
+    } else if agent_type == AgentType::Antigravity {
+        // A keyless provider: the empty value strips a gateway key the codeg
+        // process itself inherited (`acp::agent_process`), which `agy acp`
+        // would otherwise send to this provider's endpoint.
+        runtime_env.insert(key_key.to_string(), String::new());
+    }
+    if agent_type == AgentType::Antigravity {
+        use crate::acp::antigravity_gateway as gateway;
+        // The format is the binding's, whatever the raw env says.
+        runtime_env.insert(
+            gateway::GATEWAY_WIRE_PROTOCOL_ENV.to_string(),
+            gateway::wire_protocol(binding.protocol).to_string(),
+        );
+        // Declared reasoning levels: the whole list, as level variants. With
+        // none declared the gateway's own list (or one the raw env names)
+        // stands.
+        if let Some(models) = gateway::gateway_models(&gateway::parse(binding.model.as_deref())) {
+            runtime_env.insert(gateway::GATEWAY_MODELS_ENV.to_string(), models);
+        }
     }
 }
 
@@ -12035,9 +12275,11 @@ async fn apply_claude_model_picker_env(
         return;
     }
     let ids = match setting.and_then(|s| s.model_provider_id) {
-        Some(id) => match model_provider_service::get_by_id(conn, id).await {
-            Ok(Some(provider)) => picker::provider_ids(provider.model.as_deref()),
-            _ => Vec::new(),
+        Some(_) => match crate::acp::provider_binding::resolve(conn, AgentType::ClaudeCode, setting)
+            .await
+        {
+            Some(binding) => picker::provider_ids(binding.model.as_deref()),
+            None => Vec::new(),
         },
         None => crate::db::service::app_metadata_service::get_value(conn, picker::METADATA_KEY)
             .await
@@ -12087,6 +12329,7 @@ const CLAUDE_MODEL_KEY_MAP: &[(&str, &str)] = &[
 ///   value.
 /// - Gemini: returns `GEMINI_MODEL`.
 /// - DeepSeek: returns `DEEPSEEK_ACP_MODEL`.
+/// - Antigravity: returns `AGY_ACP_DEFAULT_MODEL`.
 /// - Codex: returns `OPENAI_MODEL` so the provider can override env_json (the
 ///   root `model` in `config.toml` is handled separately by
 ///   `provider_codex_model_action`).
@@ -12131,6 +12374,19 @@ pub(crate) fn parse_provider_model(
             out.insert(
                 "DEEPSEEK_ACP_MODEL".to_string(),
                 trimmed_raw.map(str::to_string),
+            );
+        }
+        // `agy acp` reads its default model from AGY_ACP_DEFAULT_MODEL, the
+        // same key `agent_env_keys` names; OPENAI_MODEL reaches nothing. The
+        // binding's value also declares reasoning levels
+        // (`acp::antigravity_gateway`), which reach the launch instead.
+        AgentType::Antigravity => {
+            out.insert(
+                "AGY_ACP_DEFAULT_MODEL".to_string(),
+                crate::acp::antigravity_gateway::parse(trimmed_raw)
+                    .default
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty()),
             );
         }
         AgentType::Codex => {
@@ -12186,7 +12442,7 @@ fn cascade_update_agent_config(
     api_key: &str,
     model_env: &BTreeMap<String, Option<String>>,
 ) -> Result<(), AcpError> {
-    if keeps_own_providers(agent_type) {
+    if !crate::acp::provider_binding::accepts_provider(agent_type) {
         return Ok(());
     }
     let (url_key, key_key, _) = agent_env_keys(agent_type);
@@ -12234,7 +12490,7 @@ fn cascade_update_agent_config(
             // (`codex_catalog::commit_user_change`).
         }
         AgentType::OpenCode => {
-            // Unreachable: OpenCode keeps its own providers (`keeps_own_providers`).
+            // Unreachable: OpenCode keeps its own providers (`provider_binding`).
         }
         AgentType::Cline => {}
         AgentType::CodeBuddy => {
@@ -12316,19 +12572,27 @@ fn cascade_update_agent_config(
     Ok(())
 }
 
-/// Cascade model provider changes (credentials + model) to all dependent agent settings
-/// and config files.
+/// Push a provider's current endpoints and key to every agent bound to it: the
+/// agent's `env_json` and its own config files, each through the format it is
+/// bound in. The agent's model value lives on its binding and is re-applied as
+/// it is. `old` is the row before the edit: an agent whose URL and key come out
+/// the same is left alone, so an edit to one format never reaches (or fails
+/// on) the agents bound through another.
 pub(crate) async fn cascade_update_model_provider(
     db: &AppDatabase,
-    provider_id: i32,
-    new_api_url: &str,
-    new_api_key: &str,
-    new_model: Option<&str>,
+    old: &crate::db::entities::model_provider::Model,
     emitter: &EventEmitter,
 ) -> Result<(), AcpError> {
+    let provider_id = old.id;
     let dependents = agent_setting_service::find_by_model_provider_id(&db.conn, provider_id)
         .await
         .map_err(|e| AcpError::protocol(e.to_string()))?;
+    let Some(provider) = model_provider_service::get_by_id(&db.conn, provider_id)
+        .await
+        .map_err(|e| AcpError::protocol(e.to_string()))?
+    else {
+        return Ok(());
+    };
 
     let mut codex_error = None;
     for setting in &dependents {
@@ -12336,8 +12600,24 @@ pub(crate) async fn cascade_update_model_provider(
             Ok(at) => at,
             Err(_) => continue,
         };
-
-        if keeps_own_providers(agent_type) {
+        let Some(binding) =
+            crate::acp::provider_binding::ResolvedBinding::of(agent_type, setting, &provider)
+        else {
+            continue;
+        };
+        let before = crate::acp::provider_binding::ResolvedBinding::of(agent_type, setting, old);
+        // A format the provider no longer serves gives way to another the
+        // agent talks (`ResolvedBinding::of`); the binding stores the one now
+        // in use, even where its URL and key are the same.
+        let moved_protocol = setting
+            .model_provider_protocol
+            .as_deref()
+            .is_some_and(|stored| stored != binding.protocol.as_str());
+        if !moved_protocol
+            && before
+                .as_ref()
+                .is_some_and(|b| b.base_url == binding.base_url && b.api_key == binding.api_key)
+        {
             continue;
         }
 
@@ -12349,14 +12629,19 @@ pub(crate) async fn cascade_update_model_provider(
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_default();
 
-        if !new_api_url.trim().is_empty() {
-            env_map.insert(url_key.to_string(), new_api_url.to_string());
+        if !binding.base_url.trim().is_empty() {
+            env_map.insert(url_key.to_string(), binding.base_url.clone());
         }
-        if !new_api_key.trim().is_empty() {
-            env_map.insert(key_key.to_string(), new_api_key.to_string());
+        // The provider's key is the binding's: one it no longer has must not
+        // survive here, or the launch sends the old key to the (possibly new)
+        // endpoint.
+        if binding.api_key.trim().is_empty() {
+            env_map.remove(key_key);
+        } else {
+            env_map.insert(key_key.to_string(), binding.api_key.clone());
         }
 
-        let model_env = parse_provider_model(agent_type, new_model);
+        let model_env = parse_provider_model(agent_type, binding.model.as_deref());
         for (k, v) in &model_env {
             match v {
                 Some(value) => {
@@ -12368,19 +12653,23 @@ pub(crate) async fn cascade_update_model_provider(
             }
         }
 
+        let mut columns = agent_setting_service::ProviderBindingColumns::of(setting);
+        if moved_protocol {
+            columns.protocol = Some(binding.protocol.as_str().to_string());
+        }
         let patch = agent_setting_service::AgentSettingsUpdate {
             enabled: setting.enabled,
             env_json: serialize_env_map(&env_map)?,
-            model_provider_id: setting.model_provider_id,
+            binding: columns,
         };
         agent_setting_service::update(&db.conn, agent_type, patch)
             .await
             .map_err(|e| AcpError::protocol(e.to_string()))?;
 
         // 2. Update on-disk config files. Codex's go through the commit
-        // coordinator, which reads the provider's new row (and fetches its
-        // list when that is the source); its failure is reported, after the
-        // other agents are done.
+        // coordinator, which reads the binding and the provider's new row (and
+        // fetches its list when that is the source); its failure is reported,
+        // after the other agents are done.
         if agent_type == AgentType::Codex {
             let change = crate::commands::codex_catalog::CodexUserChange::reapply(
                 crate::acp::codex_catalog_commit::FetchPolicy::IfNeeded,
@@ -12389,7 +12678,7 @@ pub(crate) async fn cascade_update_model_provider(
                 codex_error = Some(e);
             }
         } else if let Err(e) =
-            cascade_update_agent_config(agent_type, new_api_url, new_api_key, &model_env)
+            cascade_update_agent_config(agent_type, &binding.base_url, &binding.api_key, &model_env)
         {
             tracing::warn!(
                 "[ModelProvider] cascade_update_agent_config({agent_type}) failed: {e}, skipping config update"
@@ -12725,21 +13014,14 @@ pub(crate) async fn acp_update_agent_env_and_refresh(
     agent_type: AgentType,
     enabled: bool,
     env: BTreeMap<String, String>,
-    model_provider_id: Option<i32>,
+    binding: Option<ProviderBindingRequest>,
     db: &AppDatabase,
     manager: &ConnectionManager,
     data_dir: &Path,
     emitter: &EventEmitter,
 ) -> Result<usize, AcpError> {
-    acp_update_agent_env_core(agent_type, enabled, env, model_provider_id, db, emitter).await?;
-    Ok(refresh_config_staleness(
-        manager,
-        db,
-        data_dir,
-        &[agent_type],
-        ConfigStaleKind::AgentConfig,
-    )
-    .await)
+    acp_update_agent_env_core(agent_type, enabled, env, binding, db, emitter).await?;
+    Ok(refresh_config_staleness(manager, db, data_dir, &[agent_type], ConfigStaleKind::AgentConfig).await)
 }
 
 /// `acp_update_agent_preferences_core` followed by a staleness refresh. Shared
@@ -12779,6 +13061,398 @@ pub(crate) async fn acp_update_agent_preferences_and_refresh(
     .await)
 }
 
+/// What a connect replays on the session, and which conversation row the
+/// connection is bound to for persisting its selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectSelection {
+    pub mode_id: Option<String>,
+    pub config_values: BTreeMap<String, String>,
+    /// The conversation row resolved for this connect; `None` for a draft.
+    pub row_id: Option<i32>,
+    /// The row's pending composer mode, restored onto the connection.
+    pub composer_mode_id: Option<String>,
+}
+
+/// Resolve the selection a connect replays (codeg#1179).
+///
+/// The row is `conversation_id` when it is live and runs `agent_type`, else —
+/// given `session_id` — the live row holding `(session_id, agent_type)`.
+///
+/// - Row with a stored selection → ONLY that is replayed; the client's
+///   new-conversation default never reaches an existing conversation, and an
+///   option the snapshot lacks is left to the resumed agent.
+/// - Row without one (legacy NULL / unparsable) → once, then frozen by the
+///   persister: a to-do task's CURRENT conversation whose task names the
+///   row's agent replays the task's tuple; any other task row (agent differs)
+///   or an automation run's row replays nothing (the resumed agent's own
+///   selection gets frozen); only an ordinary conversation takes the client's
+///   default.
+/// - No row (draft) → the client's default.
+///
+/// The row, the task binding and the automation-run link are read in ONE read
+/// transaction under the persister lock, so it never mixes a pre-relink NULL
+/// selection with a post-relink "no owner" and never reads mid-write.
+pub async fn resolve_connect_selection(
+    db: &sea_orm::DatabaseConnection,
+    manager: &ConnectionManager,
+    agent_type: AgentType,
+    conversation_id: Option<i32>,
+    session_id: Option<&str>,
+    client_mode_id: Option<String>,
+    client_config_values: BTreeMap<String, String>,
+) -> ConnectSelection {
+    let client = ConnectSelection {
+        mode_id: client_mode_id,
+        config_values: client_config_values,
+        row_id: None,
+        composer_mode_id: None,
+    };
+    let _guard = manager.selection.lock().await;
+    match resolve_connect_selection_tx(db, agent_type, conversation_id, session_id, &client).await
+    {
+        Ok(sel) => sel,
+        Err(e) => {
+            tracing::warn!("[ACP] resolve_connect_selection failed, using the client's: {e}");
+            client
+        }
+    }
+}
+
+async fn resolve_connect_selection_tx(
+    db: &sea_orm::DatabaseConnection,
+    agent_type: AgentType,
+    conversation_id: Option<i32>,
+    session_id: Option<&str>,
+    client: &ConnectSelection,
+) -> Result<ConnectSelection, crate::db::error::DbError> {
+    use crate::db::entities::{automation_run, conversation, work_task};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
+
+    let agent_str = serde_json::to_value(agent_type)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default();
+    let txn = db.begin().await?;
+    let mut row = match conversation_id.filter(|id| *id > 0) {
+        Some(id) => conversation::Entity::find_by_id(id)
+            .filter(conversation::Column::DeletedAt.is_null())
+            .one(&txn)
+            .await?
+            .filter(|r| r.agent_type == agent_str),
+        None => None,
+    };
+    if row.is_none() {
+        if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+            row = conversation::Entity::find()
+                .filter(conversation::Column::ExternalId.eq(sid))
+                .filter(conversation::Column::AgentType.eq(agent_str.clone()))
+                .filter(conversation::Column::DeletedAt.is_null())
+                .one(&txn)
+                .await?;
+        }
+    }
+    let Some(row) = row else {
+        txn.commit().await?;
+        return Ok(client.clone());
+    };
+    if let Some(stored) =
+        crate::models::ConversationSelection::parse(row.selector_state.as_deref())
+    {
+        txn.commit().await?;
+        return Ok(ConnectSelection {
+            mode_id: stored.mode_id,
+            config_values: stored.config_values,
+            row_id: Some(row.id),
+            composer_mode_id: stored.composer_mode_id,
+        });
+    }
+    // Legacy row: no selection recorded yet.
+    let task = work_task::Entity::find()
+        .filter(work_task::Column::ConversationId.eq(row.id))
+        .one(&txn)
+        .await?;
+    let selection = if let Some(task) = task {
+        let cfg: crate::models::WorkTaskConfig =
+            serde_json::from_str(&task.config).unwrap_or_default();
+        let (agent, mode, values) =
+            crate::db::service::work_task_service::resolve_agent_config(&txn, task.folder_id, &cfg)
+                .await?;
+        if agent.as_deref() == Some(agent_str.as_str()) {
+            ConnectSelection {
+                mode_id: mode,
+                config_values: values,
+                row_id: Some(row.id),
+                composer_mode_id: None,
+            }
+        } else {
+            ConnectSelection {
+                row_id: Some(row.id),
+                ..Default::default()
+            }
+        }
+    } else {
+        let automation = automation_run::Entity::find()
+            .filter(automation_run::Column::ConversationId.eq(row.id))
+            .one(&txn)
+            .await?;
+        if automation.is_some() {
+            ConnectSelection {
+                row_id: Some(row.id),
+                ..Default::default()
+            }
+        } else {
+            ConnectSelection {
+                row_id: Some(row.id),
+                ..client.clone()
+            }
+        }
+    };
+    txn.commit().await?;
+    Ok(selection)
+}
+
+/// [`resolve_connect_selection`] + spawn + bind: the connect path every
+/// user-facing entry point (Tauri, web, chat channel) shares.
+///
+/// A connection that ended before it could be bound — a resume the agent
+/// refused during its handshake, or a session it lost — is reported like a
+/// closed one (`ConnectionNotFound`): the web client's attach and the chat
+/// channel's routing need a live connection, and have no other way to learn
+/// it is gone. The desktop app reads such an ending from the connection's own
+/// events instead (see [`spawn_and_bind_conversation_selection`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_with_conversation_selection(
+    manager: &ConnectionManager,
+    db: &sea_orm::DatabaseConnection,
+    agent_type: AgentType,
+    working_dir: Option<String>,
+    session_id: Option<String>,
+    runtime_env: BTreeMap<String, String>,
+    owner_window_label: String,
+    emitter: EventEmitter,
+    conversation_id: Option<i32>,
+    client_mode_id: Option<String>,
+    client_config_values: BTreeMap<String, String>,
+) -> Result<String, AcpError> {
+    let spawned = spawn_and_bind_conversation_selection(
+        manager,
+        db,
+        agent_type,
+        working_dir,
+        session_id,
+        runtime_env,
+        owner_window_label,
+        emitter,
+        conversation_id,
+        client_mode_id,
+        client_config_values,
+    )
+    .await?;
+    spawned.bound?;
+    Ok(spawned.connection_id)
+}
+
+/// A spawned connection, and whether binding it to its conversation's row
+/// worked (`Err` only when the connection had already ended).
+pub(crate) struct SpawnedConversationConnection {
+    pub connection_id: String,
+    pub bound: Result<(), AcpError>,
+}
+
+/// [`spawn_with_conversation_selection`] that hands the connection back even
+/// when it ended before the bind, saying so in `bound`.
+///
+/// For the desktop app's `acp_connect`: its client buffers every event of a
+/// connection it has not routed yet and replays them once it has the id, so a
+/// resume that ended during its handshake still shows why — the error with its
+/// code, or `SessionLoadFailed` and its banner (a codex session another
+/// process holds is `session_busy`, with Reload). Refusing the id instead
+/// showed every such ending as a bare "connection not found".
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_and_bind_conversation_selection(
+    manager: &ConnectionManager,
+    db: &sea_orm::DatabaseConnection,
+    agent_type: AgentType,
+    working_dir: Option<String>,
+    session_id: Option<String>,
+    runtime_env: BTreeMap<String, String>,
+    owner_window_label: String,
+    emitter: EventEmitter,
+    conversation_id: Option<i32>,
+    client_mode_id: Option<String>,
+    client_config_values: BTreeMap<String, String>,
+) -> Result<SpawnedConversationConnection, AcpError> {
+    let selection = resolve_connect_selection(
+        db,
+        manager,
+        agent_type,
+        conversation_id,
+        session_id.as_deref(),
+        client_mode_id,
+        client_config_values,
+    )
+    .await;
+    let connection_id = manager
+        .spawn_agent(
+            agent_type,
+            working_dir,
+            session_id,
+            runtime_env,
+            owner_window_label,
+            emitter,
+            selection.mode_id.clone(),
+            selection.config_values.clone(),
+        )
+        .await?;
+    // Before returning, so a setter right after connect finds the binding.
+    let bound = match selection.row_id {
+        Some(row_id) => {
+            manager
+                .bind_selection_conversation(&connection_id, row_id, selection.composer_mode_id)
+                .await
+        }
+        None => Ok(()),
+    };
+    Ok(SpawnedConversationConnection {
+        connection_id,
+        bound,
+    })
+}
+
+#[cfg(test)]
+mod connect_selection_tests {
+    use super::*;
+    use crate::db::service::conversation_service;
+    use crate::db::test_helpers::{fresh_in_memory_db, seed_folder};
+    use crate::models::ConversationSelection;
+
+    fn client() -> (Option<String>, BTreeMap<String, String>) {
+        let mut v = BTreeMap::new();
+        v.insert("model".to_string(), "default-model".to_string());
+        v.insert("effort".to_string(), "high".to_string());
+        (Some("default-mode".to_string()), v)
+    }
+
+    #[tokio::test]
+    async fn a_stored_selection_is_replayed_alone() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-1179-connect").await;
+        let conv = conversation_service::create(&db.conn, folder, AgentType::Codex, None, None)
+            .await
+            .unwrap();
+        let mut values = BTreeMap::new();
+        values.insert("model".to_string(), "picked".to_string());
+        conversation_service::set_selector_state(
+            &db.conn,
+            conv.id,
+            &ConversationSelection {
+                mode_id: None,
+                composer_mode_id: Some("plan".into()),
+                config_values: values.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let manager = ConnectionManager::new();
+        let (mode, vals) = client();
+        let sel = resolve_connect_selection(
+            &db.conn,
+            &manager,
+            AgentType::Codex,
+            Some(conv.id),
+            None,
+            mode,
+            vals,
+        )
+        .await;
+        // Neither the default's mode nor its extra option leaks in.
+        assert_eq!(sel.mode_id, None);
+        assert_eq!(sel.config_values, values);
+        assert_eq!(sel.row_id, Some(conv.id));
+        assert_eq!(sel.composer_mode_id.as_deref(), Some("plan"));
+    }
+
+    #[tokio::test]
+    async fn drafts_legacy_rows_and_other_agents_fall_back_as_specified() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-1179-connect-legacy").await;
+        let conv = conversation_service::create(&db.conn, folder, AgentType::Codex, None, None)
+            .await
+            .unwrap();
+        let manager = ConnectionManager::new();
+        let (mode, vals) = client();
+
+        // Legacy ordinary row → the client's default, bound to the row.
+        let sel = resolve_connect_selection(
+            &db.conn,
+            &manager,
+            AgentType::Codex,
+            Some(conv.id),
+            None,
+            mode.clone(),
+            vals.clone(),
+        )
+        .await;
+        assert_eq!(sel.mode_id, mode);
+        assert_eq!(sel.config_values, vals);
+        assert_eq!(sel.row_id, Some(conv.id));
+
+        // Another agent / unknown row → treated as a draft.
+        let sel = resolve_connect_selection(
+            &db.conn,
+            &manager,
+            AgentType::ClaudeCode,
+            Some(conv.id),
+            None,
+            mode.clone(),
+            vals.clone(),
+        )
+        .await;
+        assert_eq!(sel.row_id, None);
+        assert_eq!(sel.config_values, vals);
+
+        // A legacy task conversation whose task names another agent → nothing.
+        let task = crate::db::service::work_task_service::create(
+            &db.conn,
+            crate::models::WorkTaskDraft {
+                folder_id: folder,
+                title: "t".into(),
+                config: serde_json::json!({
+                    "display_text": "x",
+                    "prompt_blocks": [{ "type": "text", "text": "x" }],
+                    "agent_type": "claude_code",
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            use crate::db::entities::work_task;
+            use sea_orm::sea_query::Expr;
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+            work_task::Entity::update_many()
+                .col_expr(work_task::Column::ConversationId, Expr::value(Some(conv.id)))
+                .filter(work_task::Column::Id.eq(task.id))
+                .exec(&db.conn)
+                .await
+                .unwrap();
+        }
+        let sel = resolve_connect_selection(
+            &db.conn,
+            &manager,
+            AgentType::Codex,
+            Some(conv.id),
+            None,
+            mode,
+            vals,
+        )
+        .await;
+        assert_eq!(sel.row_id, Some(conv.id));
+        assert_eq!(sel.mode_id, None);
+        assert!(sel.config_values.is_empty());
+    }
+}
+
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 #[allow(clippy::too_many_arguments)]
@@ -12788,6 +13462,7 @@ pub async fn acp_connect(
     session_id: Option<String>,
     preferred_mode_id: Option<String>,
     preferred_config_values: Option<BTreeMap<String, String>>,
+    conversation_id: Option<i32>,
     manager: State<'_, ConnectionManager>,
     db: State<'_, AppDatabase>,
     app_handle: tauri::AppHandle,
@@ -12819,44 +13494,95 @@ pub async fn acp_connect(
         preferred_config_values.unwrap_or_default(),
     )
     .await;
-    let emitter = EventEmitter::Tauri(app_handle);
+    let emitter = EventEmitter::from_app(&app_handle);
+    let spawned = spawn_and_bind_conversation_selection(
+        &manager,
+        &db.conn,
+        agent_type,
+        working_dir,
+        session_id,
+        runtime_env,
+        window.label().to_string(),
+        emitter,
+        conversation_id,
+        preferred_mode_id,
+        preferred_config_values,
+    )
+    .await?;
+    if let Err(e) = spawned.bound {
+        // Ended during its handshake: the webview replays the connection's
+        // buffered events once it routes this id, which say why.
+        tracing::info!(
+            "[ACP] connection {} ended before its conversation could be bound: {e}",
+            spawned.connection_id
+        );
+    }
+    Ok(spawned.connection_id)
+}
+
+/// Record the composer's pending mode pick on a connection (never sent to the
+/// agent; the tab applies it at its next send). `initial` = a draft's
+/// one-time hand-over at its first send. Returns whether it applied.
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_set_composer_mode(
+    connection_id: String,
+    mode_id: Option<String>,
+    initial: Option<bool>,
+    manager: State<'_, ConnectionManager>,
+) -> Result<bool, AcpError> {
     manager
-        .spawn_agent(
-            agent_type,
-            working_dir,
-            session_id,
-            runtime_env,
-            window.label().to_string(),
-            emitter,
-            preferred_mode_id,
-            preferred_config_values,
-        )
+        .set_composer_mode(&connection_id, mode_id, initial.unwrap_or(false))
         .await
 }
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
+#[allow(clippy::too_many_arguments)]
 pub async fn acp_prompt(
     connection_id: String,
     blocks: Vec<PromptInputBlock>,
     folder_id: Option<i32>,
     conversation_id: Option<i32>,
     client_message_id: Option<String>,
+    // An edited message: cut the session back to just before the message it
+    // replaces, in the same step (see `crate::acp::rewind`).
+    rewind: Option<crate::acp::rewind::RewindTarget>,
     db: State<'_, crate::db::AppDatabase>,
     manager: State<'_, ConnectionManager>,
 ) -> Result<(), AcpError> {
-    manager
-        .send_prompt_linked_with_message_id(
-            &db,
-            &connection_id,
-            blocks,
-            folder_id,
-            conversation_id,
-            None,
-            client_message_id,
-        )
-        .await
-        .map(|_| ())
+    match rewind {
+        Some(rewind) => {
+            manager
+                .send_prompt_linked_rewinding(
+                    &db,
+                    &connection_id,
+                    blocks,
+                    folder_id,
+                    conversation_id,
+                    client_message_id,
+                    rewind,
+                )
+                .await?
+        }
+        None => {
+            manager
+                .send_prompt_linked_with_message_id(
+                    &db,
+                    &connection_id,
+                    blocks,
+                    folder_id,
+                    conversation_id,
+                    None,
+                    client_message_id,
+                )
+                .await?
+        }
+    };
+    // A person typed this in a codeg window: a dispatch they write in is
+    // theirs from now on.
+    crate::personal_agent::note_owner_prompt(&connection_id, conversation_id);
+    Ok(())
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -12962,6 +13688,19 @@ pub async fn acp_cancel(
     db: State<'_, AppDatabase>,
     manager: State<'_, ConnectionManager>,
 ) -> Result<(), AcpError> {
+    // A personal agent's handed-out work: the owner stopping it (D2),
+    // through to its end even if this call is dropped.
+    let conn = connection_id.clone();
+    let stopped = crate::commands::personal_agent::on_own_task(async move {
+        crate::personal_agent::stop::note_owner_cancel(&conn)
+            .await
+            .map_err(crate::app_error::AppCommandError::task_execution_failed)
+    })
+    .await
+    .map_err(|e| AcpError::protocol(e.message))?;
+    if stopped {
+        return Ok(());
+    }
     manager.cancel(&db.conn, &connection_id).await
 }
 
@@ -13044,9 +13783,16 @@ pub async fn acp_answer_plan_approval(
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn acp_disconnect(
     connection_id: String,
+    only_if_idle: Option<bool>,
     manager: State<'_, ConnectionManager>,
-) -> Result<(), AcpError> {
-    manager.disconnect(&connection_id).await
+) -> Result<Option<bool>, AcpError> {
+    if only_if_idle == Some(true) {
+        return manager
+            .release_idle(&connection_id, chrono::Utc::now())
+            .await
+            .map(Some);
+    }
+    manager.disconnect(&connection_id).await.map(|()| None)
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -13123,14 +13869,22 @@ pub async fn acp_get_session_snapshot_by_conversation(
 /// connection by `external_id` and the frontend would mis-tag it as a locally
 /// owned connection, tearing it down (killing the real owner's agent) on tab
 /// close. Discovering it here lets the second client attach as a viewer.
+///
+/// A conversation the user moved to another folder only discovers connections
+/// launched in the folder it is in NOW: one still running in the folder it left
+/// (a client that missed the move, or a turn that was in flight) is not
+/// something to attach to — the next prompt there is refused anyway.
 pub(crate) async fn acp_find_connection_for_conversation_core(
     manager: &ConnectionManager,
+    db: &sea_orm::DatabaseConnection,
     conversation_id: i32,
     session_id: Option<&str>,
     agent_type: AgentType,
 ) -> Result<Option<crate::acp::ConversationConnectionInfo>, AcpError> {
+    let fence = manager.relocation_fence(db, conversation_id).await;
+    let dir = fence.as_ref().map(|(_, path)| path.as_str());
     let connection_id = match manager
-        .find_connection_by_conversation_id(conversation_id)
+        .find_connection_by_conversation_id_in(conversation_id, dir)
         .await
     {
         Some(id) => id,
@@ -13140,7 +13894,7 @@ pub(crate) async fn acp_find_connection_for_conversation_core(
         None => match session_id {
             Some(sid) if !sid.is_empty() => {
                 match manager
-                    .find_connection_by_external_id(sid, agent_type)
+                    .find_connection_by_external_id_in(sid, agent_type, dir)
                     .await
                 {
                     Some(id) => id,
@@ -13183,9 +13937,11 @@ pub async fn acp_find_connection_for_conversation(
     session_id: Option<String>,
     agent_type: AgentType,
     manager: State<'_, ConnectionManager>,
+    db: State<'_, AppDatabase>,
 ) -> Result<Option<crate::acp::ConversationConnectionInfo>, AcpError> {
     acp_find_connection_for_conversation_core(
         &manager,
+        &db.conn,
         conversation_id,
         session_id.as_deref(),
         agent_type,
@@ -13554,6 +14310,12 @@ pub(crate) async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgen
             cursor_settings,
             claude_model_picker,
             model_provider_id: setting.and_then(|m| m.model_provider_id),
+            model_provider_protocol: setting.and_then(|m| {
+                m.model_provider_protocol
+                    .as_deref()
+                    .and_then(crate::models::model_provider::ProviderProtocol::parse)
+            }),
+            model_provider_model: setting.and_then(|m| m.model_provider_model.clone()),
             icon_url: agent_type
                 .custom_id()
                 .and_then(custom_registry::icon_for)
@@ -13594,26 +14356,6 @@ pub async fn acp_clear_binary_cache(agent_type: AgentType) -> Result<(), AcpErro
     Ok(())
 }
 
-/// Scan the system temp directory for artifacts leaked by agent launches from
-/// BEFORE per-launch temp isolation shipped. Read-only.
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_scan_leaked_temp() -> Result<crate::acp::temp_reclaim::LeakedTempScan, AcpError> {
-    tokio::task::spawn_blocking(crate::acp::temp_reclaim::scan)
-        .await
-        .map_err(|e| AcpError::protocol(e.to_string()))
-}
-
-/// Delete the given leaked artifacts. Every path is re-validated immediately
-/// before deletion — see `temp_reclaim::reclaim`, which does not trust this
-/// list.
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_reclaim_leaked_temp(
-    paths: Vec<String>,
-) -> Result<crate::acp::temp_reclaim::LeakedTempReclaim, AcpError> {
-    tokio::task::spawn_blocking(move || crate::acp::temp_reclaim::reclaim(paths))
-        .await
-        .map_err(|e| AcpError::protocol(e.to_string()))
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn acp_update_agent_preferences_core(
@@ -13740,7 +14482,7 @@ pub async fn acp_update_agent_preferences(
         .app_data_dir()
         .map(|p| crate::paths::resolve_effective_data_dir(&p))
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_update_agent_preferences_and_refresh(
         agent_type,
         enabled,
@@ -13756,14 +14498,44 @@ pub async fn acp_update_agent_preferences(
     .await
 }
 
+/// What a settings save asks to bind: the provider, the format to talk to it
+/// in (the agent's first one the provider serves, when omitted), and the
+/// agent's own model value for it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBindingRequest {
+    pub provider_id: i32,
+    #[serde(default)]
+    pub protocol: Option<crate::models::model_provider::ProviderProtocol>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl ProviderBindingRequest {
+    /// The request the flat command arguments make.
+    pub fn from_args(
+        provider_id: Option<i32>,
+        protocol: Option<crate::models::model_provider::ProviderProtocol>,
+        model: Option<String>,
+    ) -> Option<Self> {
+        provider_id.map(|provider_id| Self {
+            provider_id,
+            protocol,
+            model,
+        })
+    }
+}
+
 pub(crate) async fn acp_update_agent_env_core(
     agent_type: AgentType,
     enabled: bool,
     env: BTreeMap<String, String>,
-    model_provider_id: Option<i32>,
+    binding: Option<ProviderBindingRequest>,
     db: &AppDatabase,
     emitter: &EventEmitter,
 ) -> Result<(), AcpError> {
+    use crate::acp::provider_binding;
+
     let default = agent_setting_service::AgentDefaultInput {
         agent_type,
         registry_id: registry::registry_id_for(agent_type).to_string(),
@@ -13774,9 +14546,9 @@ pub(crate) async fn acp_update_agent_env_core(
         .await
         .map_err(|e| AcpError::protocol(e.to_string()))?;
 
-    // If a provider is selected, the provider's model field is authoritative:
-    // each relevant env key is set when the provider has a value and cleared
-    // (removed) when empty. Codex's own files follow the binding below.
+    // If a provider is bound, the binding's model value is authoritative: each
+    // relevant env key is set when it has a value and cleared (removed) when
+    // empty. Codex's own files follow the binding below.
     let mut merged_env = env;
     // When a Claude provider is bound, capture the inputs to also rewrite the
     // on-disk config.env below. Claude's model fields live in config.env, which
@@ -13786,13 +14558,12 @@ pub(crate) async fn acp_update_agent_env_core(
     // launch. Binding must therefore be authoritative on disk too, matching the
     // provider-edit cascade.
     let mut claude_local_cascade: Option<(String, String, BTreeMap<String, Option<String>>)> = None;
-    if let Some(pid) = model_provider_id {
-        // MiniMax Code keeps its own login and providers, and launches with
-        // nothing but its explicit env (see `build_runtime_env_from_setting`).
-        // A bound provider's model would reach it anyway, as the OPENAI_MODEL
-        // that `parse_provider_model` falls back to. OpenCode keeps its
-        // providers in its own config and credential store.
-        if keeps_own_providers(agent_type) {
+    let mut columns = agent_setting_service::ProviderBindingColumns::none();
+    if let Some(request) = binding {
+        let pid = request.provider_id;
+        // An agent that only talks to its own service, or keeps its providers
+        // in its own configuration (MiniMax Code, OpenCode), takes none.
+        if !provider_binding::accepts_provider(agent_type) {
             return Err(AcpError::protocol(format!(
                 "{agent_type} uses its own provider configuration; model provider {pid} cannot be bound to it"
             )));
@@ -13802,25 +14573,35 @@ pub(crate) async fn acp_update_agent_env_core(
             .map_err(|e| AcpError::protocol(e.to_string()))?
             .ok_or_else(|| AcpError::protocol(format!("model provider not found: {pid}")))?;
 
-        // Reject cross-type binding: provider.model is formatted for its declared
-        // agent_type (Claude = JSON, Codex/Gemini/others = plain string). Binding
-        // a mismatched provider would parse the model under the wrong format and
-        // silently write invalid env / config.toml entries.
-        let provider_agent_type: AgentType =
-            serde_json::from_value(serde_json::Value::String(provider.agent_type.clone()))
-                .map_err(|_| {
-                    AcpError::protocol(format!(
-                        "model provider {pid} has invalid agent_type: {}",
-                        provider.agent_type
-                    ))
-                })?;
-        if provider_agent_type != agent_type {
+        // The format must be one this agent talks and the provider serves;
+        // the model value is in this agent's own format.
+        let protocol = match request.protocol {
+            Some(protocol) => protocol,
+            None => provider_binding::default_protocol(agent_type, &provider).ok_or_else(|| {
+                AcpError::protocol(format!(
+                    "model provider {pid} serves no API format {agent_type} can use"
+                ))
+            })?,
+        };
+        if !provider_binding::binding_protocols(agent_type).contains(&protocol) {
             return Err(AcpError::protocol(format!(
-                "model provider {pid} is for {provider_agent_type}, cannot be bound to {agent_type}"
+                "{agent_type} cannot talk {protocol} to model provider {pid}"
             )));
         }
+        let Some(base_url) = crate::models::model_provider::endpoint_url(&provider, protocol)
+        else {
+            return Err(AcpError::protocol(format!(
+                "model provider {pid} has no {protocol} endpoint"
+            )));
+        };
+        let model = request
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        crate::commands::model_provider::validate_model(&agent_type.as_wire(), model.as_deref())
+            .map_err(|e| AcpError::protocol(e.message))?;
 
-        let model_env = parse_provider_model(agent_type, provider.model.as_deref());
+        let model_env = parse_provider_model(agent_type, model.as_deref());
         for (k, v) in &model_env {
             match v {
                 Some(value) => {
@@ -13835,18 +14616,20 @@ pub(crate) async fn acp_update_agent_env_core(
         // below; Gemini's analogous config.env gap is pre-existing and out of
         // scope here. Only Claude needs the local-config cascade on bind.
         if agent_type == AgentType::ClaudeCode {
-            claude_local_cascade = Some((
-                provider.api_url.clone(),
-                provider.api_key.clone(),
-                model_env,
-            ));
+            claude_local_cascade = Some((base_url, provider.api_key.clone(), model_env));
         }
+        columns = agent_setting_service::ProviderBindingColumns {
+            provider_id: Some(pid),
+            protocol: Some(protocol.as_str().to_string()),
+            model,
+        };
     }
+    let bound = columns.provider_id.is_some();
 
     let patch = agent_setting_service::AgentSettingsUpdate {
         enabled,
         env_json: serialize_env_map(&merged_env)?,
-        model_provider_id,
+        binding: columns,
     };
     agent_setting_service::update(&db.conn, agent_type, patch)
         .await
@@ -13866,7 +14649,7 @@ pub(crate) async fn acp_update_agent_env_core(
     // Codex bound to a provider: its endpoint, key and model list reach
     // codex's files, the list fetched from the provider when it is the
     // source. Unbinding leaves them to the panel save that follows.
-    if agent_type == AgentType::Codex && model_provider_id.is_some() {
+    if agent_type == AgentType::Codex && bound {
         let change = crate::commands::codex_catalog::CodexUserChange::reapply(
             crate::acp::codex_catalog_commit::FetchPolicy::IfNeeded,
         );
@@ -13881,11 +14664,14 @@ pub(crate) async fn acp_update_agent_env_core(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
+#[allow(clippy::too_many_arguments)]
 pub async fn acp_update_agent_env(
     agent_type: AgentType,
     enabled: bool,
     env: BTreeMap<String, String>,
     model_provider_id: Option<i32>,
+    model_provider_protocol: Option<crate::models::model_provider::ProviderProtocol>,
+    model_provider_model: Option<String>,
     manager: State<'_, ConnectionManager>,
     db: State<'_, AppDatabase>,
     app: tauri::AppHandle,
@@ -13895,12 +14681,16 @@ pub async fn acp_update_agent_env(
         .app_data_dir()
         .map(|p| crate::paths::resolve_effective_data_dir(&p))
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_update_agent_env_and_refresh(
         agent_type,
         enabled,
         env,
-        model_provider_id,
+        ProviderBindingRequest::from_args(
+            model_provider_id,
+            model_provider_protocol,
+            model_provider_model,
+        ),
         &db,
         &manager,
         &app_data_dir,
@@ -14014,6 +14804,8 @@ pub(crate) async fn acp_update_agent_config_core(
         //    snapshot can't silently drop config written by another window / the
         //    MCP settings path since the panel opened.
         if grok_config_toml.is_some() || grok_structured.is_some() {
+            // From the read to the write: `[mcp_servers]` lives in this file.
+            let _mcp_lock = mcp_write_lock()?;
             let base = match grok_config_toml {
                 Some(text) => text,
                 None => read_grok_config_or_empty()?,
@@ -14171,7 +14963,7 @@ pub async fn acp_update_agent_config(
         .app_data_dir()
         .map(|p| crate::paths::resolve_effective_data_dir(&p))
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_update_agent_config_and_refresh(
         agent_type,
         config_json,
@@ -14204,7 +14996,7 @@ pub async fn acp_update_hermes_config(
     raw_config_yaml: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<(), AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_update_hermes_config_core(
         HermesConfigUpdate {
             provider,
@@ -14262,7 +15054,7 @@ pub async fn acp_update_kimi_code_config(
         .app_data_dir()
         .map(|p| crate::paths::resolve_effective_data_dir(&p))
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_update_kimi_code_config_and_refresh(
         KimiCodeConfigUpdate {
             mode,
@@ -14312,7 +15104,7 @@ pub async fn acp_update_pi_config(
         .app_data_dir()
         .map(|p| crate::paths::resolve_effective_data_dir(&p))
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_update_pi_config_and_refresh(
         PiConfigUpdate {
             provider,
@@ -14382,6 +15174,29 @@ pub async fn acp_pi_project_trust_state(
     acp_pi_project_trust_state_core(&db, workspace).await
 }
 
+/// Compatibility only: these retired commands deliberately take no arguments.
+/// Never extract a legacy payload or start an agent for any of them.
+pub(crate) const ANTIGRAVITY_LOGIN_MIGRATION: &str =
+    "Antigravity sign-in moved to the host terminal. Run `agy acp --login` in a terminal on the Codeg host.";
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub fn acp_antigravity_login_start() -> Result<(), &'static str> {
+    Err(ANTIGRAVITY_LOGIN_MIGRATION)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub fn acp_antigravity_login_finish() -> Result<(), &'static str> {
+    Err(ANTIGRAVITY_LOGIN_MIGRATION)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub fn acp_antigravity_login_cancel() -> Result<(), &'static str> {
+    Err(ANTIGRAVITY_LOGIN_MIGRATION)
+}
+
 /// Project the saved Antigravity auth choice into the server's settings file,
 /// and say whether it landed. Called by the settings panel after a save.
 #[cfg(feature = "tauri-runtime")]
@@ -14390,34 +15205,6 @@ pub async fn acp_sync_antigravity_settings(
     db: tauri::State<'_, AppDatabase>,
 ) -> Result<crate::acp::connection::AntigravitySyncReport, AcpError> {
     acp_sync_antigravity_settings_core(&db).await
-}
-
-/// Start a browser-free Antigravity sign-in for a machine with no desktop.
-#[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_antigravity_login_start(
-    db: tauri::State<'_, AppDatabase>,
-    method_id: String,
-) -> Result<crate::acp::antigravity_login::AntigravityLoginStart, AcpError> {
-    acp_antigravity_login_start_core(&db, method_id).await
-}
-
-/// Complete a browser-free Antigravity sign-in from the address the user's
-/// browser was redirected to.
-#[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_antigravity_login_finish(
-    handle: String,
-    redirect: String,
-) -> Result<crate::acp::antigravity_login::AntigravityLoginOutcome, AcpError> {
-    acp_antigravity_login_finish_core(handle, redirect).await
-}
-
-/// Abandon a pending browser-free Antigravity sign-in.
-#[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_antigravity_login_cancel(handle: String) -> Result<(), AcpError> {
-    acp_antigravity_login_cancel_core(handle).await
 }
 
 /// Clear the Antigravity credential so another account can be signed in.
@@ -14725,7 +15512,7 @@ pub async fn acp_download_agent_binary(
     task_id: String,
     app: tauri::AppHandle,
 ) -> Result<(), AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_download_agent_binary_core(agent_type, version, task_id, &emitter).await
 }
 
@@ -14897,7 +15684,7 @@ pub async fn acp_update_system_agent(
     db: State<'_, AppDatabase>,
     app: tauri::AppHandle,
 ) -> Result<Option<String>, AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_update_system_agent_core(agent_type, task_id, &db, &emitter).await
 }
 
@@ -14952,8 +15739,11 @@ pub(crate) async fn acp_install_uv_tool_core(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_install_uv_tool(task_id: String, app: tauri::AppHandle) -> Result<(), AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+pub async fn acp_install_uv_tool(
+    task_id: String,
+    app: tauri::AppHandle,
+) -> Result<(), AcpError> {
+    let emitter = EventEmitter::from_app(&app);
     acp_install_uv_tool_core(task_id, &emitter).await
 }
 
@@ -15044,7 +15834,7 @@ pub async fn acp_detect_agent_local_version(
     db: State<'_, AppDatabase>,
     app: tauri::AppHandle,
 ) -> Result<Option<String>, AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_detect_agent_local_version_core(agent_type, &db.conn, &emitter).await
 }
 
@@ -15327,7 +16117,7 @@ pub async fn acp_prepare_npx_agent(
     db: State<'_, AppDatabase>,
     app: tauri::AppHandle,
 ) -> Result<String, AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_prepare_npx_agent_core(
         agent_type,
         registry_version,
@@ -15338,6 +16128,28 @@ pub async fn acp_prepare_npx_agent(
         &emitter,
     )
     .await
+}
+
+/// A binary agent's "installed" version can come from the user's OWN install
+/// (the status/list paths probe it when codeg's cache is empty), so Settings
+/// offers Uninstall for it too. Clearing the cache removes nothing then, and
+/// reporting success would be a lie the next refresh tells on — the user's
+/// copy is detected again. Refuse the way a `System` agent's uninstall does,
+/// naming what is still there, and keep the recorded version.
+fn binary_uninstall_left_user_install(
+    name: &str,
+    had_cached: bool,
+    system: Option<PathBuf>,
+) -> Option<AcpError> {
+    if had_cached {
+        return None;
+    }
+    let system = system?;
+    Some(AcpError::protocol(format!(
+        "{name} is not installed by codeg: the copy it runs is your own install at {}. \
+         Remove it with the tool you installed it with",
+        system.display()
+    )))
 }
 
 pub(crate) async fn acp_uninstall_agent_core(
@@ -15358,8 +16170,24 @@ pub(crate) async fn acp_uninstall_agent_core(
 
     let result: Result<(), AcpError> = async {
         match meta.distribution {
-            registry::AgentDistribution::Binary { .. } => {
+            registry::AgentDistribution::Binary { cmd, .. } => {
+                // The read-only probe, not `find_best_cached_binary_for_agent`:
+                // that one also patches Cursor's bundle, pointless right
+                // before deleting it.
+                let had_cached = binary_cache::detect_installed_version(agent_type, cmd)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                // Cleared regardless: an incomplete version directory is
+                // still codeg's to reclaim.
                 binary_cache::clear_agent_cache(agent_type)?;
+                if let Some(err) = binary_uninstall_left_user_install(
+                    meta.name,
+                    had_cached,
+                    resolve_system_agent_binary_for(agent_type, cmd),
+                ) {
+                    return Err(err);
+                }
             }
             registry::AgentDistribution::Npx { package, .. } => {
                 uninstall_npm_global_package(package).await?;
@@ -15413,7 +16241,7 @@ pub async fn acp_uninstall_agent(
     db: State<'_, AppDatabase>,
     app: tauri::AppHandle,
 ) -> Result<(), AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_uninstall_agent_core(agent_type, task_id, &db, &emitter).await
 }
 
@@ -15456,8 +16284,11 @@ pub(crate) async fn acp_install_pi_binary_core(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_install_pi_binary(task_id: String, app: tauri::AppHandle) -> Result<(), AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+pub async fn acp_install_pi_binary(
+    task_id: String,
+    app: tauri::AppHandle,
+) -> Result<(), AcpError> {
+    let emitter = EventEmitter::from_app(&app);
     acp_install_pi_binary_core(task_id, &emitter).await
 }
 
@@ -15502,7 +16333,7 @@ pub async fn acp_uninstall_pi_binary(
     task_id: String,
     app: tauri::AppHandle,
 ) -> Result<(), AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_uninstall_pi_binary_core(task_id, &emitter).await
 }
 
@@ -15535,14 +16366,26 @@ pub async fn acp_reorder_agents(
     db: State<'_, AppDatabase>,
     app: tauri::AppHandle,
 ) -> Result<(), AcpError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     acp_reorder_agents_core(&agent_types, &db, &emitter).await
 }
 
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+/// Every skill an agent sees in a scope, for the Skills page — each with where
+/// its link points and whose it is (`AgentSkillItem.owner`). Takes no lock.
 pub async fn acp_list_agent_skills(
     agent_type: AgentType,
     workspace_path: Option<String>,
+) -> Result<AgentSkillsListResult, AcpError> {
+    acp_list_agent_skills_with(agent_type, workspace_path, false).await
+}
+
+/// [`acp_list_agent_skills`]; with `include_broken`, dangling links under a
+/// skill's name are listed too (owner `broken`), so the page can offer to
+/// repair or remove them.
+pub(crate) async fn acp_list_agent_skills_with(
+    agent_type: AgentType,
+    workspace_path: Option<String>,
+    include_broken: bool,
 ) -> Result<AgentSkillsListResult, AcpError> {
     let Some(spec) = skill_storage_spec(agent_type) else {
         return Ok(AgentSkillsListResult {
@@ -15555,6 +16398,7 @@ pub async fn acp_list_agent_skills(
 
     let mut locations = Vec::new();
     let mut skills_by_key: BTreeMap<String, AgentSkillItem> = BTreeMap::new();
+    let mut scanned: Vec<(AgentSkillScope, PathBuf)> = Vec::new();
 
     for dir in &spec.global_dirs {
         locations.push(AgentSkillLocation {
@@ -15567,6 +16411,7 @@ pub async fn acp_list_agent_skills(
             let key = format!("global:{}", skill.id);
             skills_by_key.entry(key).or_insert(skill);
         }
+        scanned.push((AgentSkillScope::Global, dir.clone()));
     }
 
     if let Some(workspace) = workspace_path.as_deref().map(str::trim) {
@@ -15589,6 +16434,35 @@ pub async fn acp_list_agent_skills(
                     let key = format!("project:{}", skill.id);
                     skills_by_key.entry(key).or_insert(skill);
                 }
+                scanned.push((AgentSkillScope::Project, project_dir));
+            }
+        }
+    }
+
+    if include_broken {
+        for (scope, dir) in &scanned {
+            let prefix = match scope {
+                AgentSkillScope::Global => "global",
+                AgentSkillScope::Project => "project",
+            };
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let id = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let dangling = fs::symlink_metadata(&path)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false)
+                    && fs::metadata(&path).is_err();
+                if !dangling || validate_skill_id(&id).is_err() {
+                    continue;
+                }
+                skills_by_key
+                    .entry(format!("{prefix}:{id}"))
+                    .or_insert_with(|| {
+                        build_skill_item(id, *scope, AgentSkillLayout::SkillDirectory, path)
+                    });
             }
         }
     }
@@ -15604,6 +16478,7 @@ pub async fn acp_list_agent_skills(
             .cmp(&scope_rank(b.scope))
             .then_with(|| a.name.cmp(&b.name))
     });
+    crate::skills::world::annotate_items(&crate::skills::store_dir(), &mut skills);
 
     Ok(AgentSkillsListResult {
         supported: true,
@@ -15632,7 +16507,9 @@ pub(crate) async fn acp_list_agent_runtime_skills_core(
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .map(Path::new);
-    Ok(crate::acp::opencode_skills::SkillSources::for_env(&env).listing(workspace))
+    let mut listing = crate::acp::opencode_skills::SkillSources::for_env(&env).listing(workspace);
+    crate::skills::world::annotate_items(&crate::skills::store_dir(), &mut listing.skills);
+    Ok(listing)
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -15665,45 +16542,331 @@ pub async fn acp_read_agent_skill(
     if is_read_only_skill_path(agent_type, Path::new(&skill.path)) {
         skill.read_only = true;
     }
+    crate::skills::world::annotate_items(
+        &crate::skills::store_dir(),
+        std::slice::from_mut(&mut skill),
+    );
     let content_path = skill_content_path(skill.layout, Path::new(&skill.path));
     let content = fs::read_to_string(&content_path)
         .map_err(|e| AcpError::protocol(format!("failed to read skill content: {e}")))?;
     Ok(AgentSkillContent { skill, content })
 }
 
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_save_agent_skill(
+/// A Skills page error with its stable code.
+fn skill_page_error(
+    base: AppCommandError,
+    code: &str,
+    detail: Option<String>,
+) -> AppCommandError {
+    crate::skills::coded_error(base, code, detail)
+}
+
+fn skill_page_input_error(error: AcpError) -> AppCommandError {
+    use crate::skills::model::codes;
+    skill_page_error(
+        AppCommandError::invalid_input(error.to_string()),
+        codes::SKILL_INVALID,
+        None,
+    )
+}
+
+/// Which agents read the directory a Skills page write went into.
+fn skill_page_readers(
+    ctx: &crate::skills::SkillsCtx,
+    path: &Path,
+    agent_type: AgentType,
+) -> Vec<AgentType> {
+    let readers = ctx.readers_of_entry(path);
+    if readers.is_empty() {
+        vec![agent_type]
+    } else {
+        readers
+    }
+}
+
+/// Where a Skills page write goes: the agent's directories of the scope, in
+/// its reading order, how it lays skills out, and — for each directory —
+/// the other agents that read it too (global directories several agents
+/// read, as the skills engine works them out; none for a project's).
+pub(crate) struct SkillPageDirs {
+    pub kind: SkillStorageKind,
+    pub dirs: Vec<PathBuf>,
+    /// Parallel to `dirs`: the OTHER agents reading each.
+    pub shared_with: Vec<Vec<AgentType>>,
+    /// Parallel to `dirs`: the agent CLI's own bundled skills (Codex's
+    /// `skills/.system`, …) — never where a new skill goes.
+    pub read_only: Vec<bool>,
+}
+
+/// Works out an agent's [`SkillPageDirs`] — called by the Skills page's save
+/// and delete once they hold the skills lock (and by a preflight, which takes
+/// none), so who reads each folder is what it is when the write happens, not
+/// what it was when the request came in.
+pub(crate) type SkillPageDirsFn<'a> =
+    dyn Fn() -> Result<SkillPageDirs, AppCommandError> + Send + Sync + 'a;
+
+impl SkillPageDirs {
+    /// `dirs` of `agent_type`, each with the other agents of `ctx` that
+    /// read it.
+    pub(crate) fn with_readers(
+        ctx: &crate::skills::SkillsCtx,
+        agent_type: AgentType,
+        kind: SkillStorageKind,
+        dirs: Vec<PathBuf>,
+    ) -> Self {
+        let shared_with = dirs
+            .iter()
+            .map(|dir| {
+                ctx.dir_info(dir)
+                    .map(|info| {
+                        info.readers
+                            .iter()
+                            .copied()
+                            .filter(|a| *a != agent_type)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        let read_only = dirs
+            .iter()
+            .map(|dir| {
+                is_read_only_skill_path(agent_type, dir)
+                    || ctx
+                        .dir_info(dir)
+                        .is_some_and(|info| !info.read_only_for.is_empty())
+            })
+            .collect();
+        Self {
+            kind,
+            dirs,
+            shared_with,
+            read_only,
+        }
+    }
+
+    /// Where a new skill goes: the first folder only this agent reads that
+    /// is not the agent CLI's own.
+    fn own_dir(&self) -> Option<&PathBuf> {
+        self.dirs
+            .iter()
+            .zip(&self.shared_with)
+            .zip(&self.read_only)
+            .find(|((_, others), read_only)| others.is_empty() && !**read_only)
+            .map(|((dir, _), _)| dir)
+    }
+
+    /// The other agents reading the directory `entry` is in.
+    fn others_reading(&self, entry: &Path) -> Vec<AgentType> {
+        let Some(parent) = entry.parent() else {
+            return Vec::new();
+        };
+        let key = crate::skills::fsio::normalize(parent);
+        self.dirs
+            .iter()
+            .zip(&self.shared_with)
+            .find(|(dir, _)| {
+                crate::skills::fsio::same_path(&crate::skills::fsio::normalize(dir), &key)
+            })
+            .map(|(_, others)| others.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The agent's [`SkillPageDirs`] for a scope, from the environment Codeg
+/// runs in.
+fn skill_page_dirs(
+    ctx: &crate::skills::SkillsCtx,
+    agent_type: AgentType,
+    scope: AgentSkillScope,
+    skill_id: &str,
+    workspace_path: Option<&str>,
+) -> Result<SkillPageDirs, AppCommandError> {
+    use crate::skills::model::codes;
+    let Some(spec) = skill_storage_spec(agent_type) else {
+        return Err(skill_page_error(
+            AppCommandError::invalid_input(format!(
+                "{agent_type} skills are not supported in Settings yet"
+            )),
+            codes::AGENT_UNSUPPORTED,
+            None,
+        ));
+    };
+    validate_skill_id(skill_id).map_err(skill_page_input_error)?;
+    let dirs =
+        scoped_skill_dirs(agent_type, scope, workspace_path).map_err(skill_page_input_error)?;
+    Ok(match scope {
+        AgentSkillScope::Global => SkillPageDirs::with_readers(ctx, agent_type, spec.kind, dirs),
+        AgentSkillScope::Project => SkillPageDirs {
+            kind: spec.kind,
+            shared_with: vec![Vec::new(); dirs.len()],
+            read_only: dirs
+                .iter()
+                .map(|dir| is_read_only_skill_path(agent_type, dir))
+                .collect(),
+            dirs,
+        },
+    })
+}
+
+fn agent_list(agents: &[AgentType]) -> String {
+    agents
+        .iter()
+        .map(|a| a.as_wire().into_owned())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Create or save one of an agent's own skills (the Skills page).
+///
+/// Under the skills lock. Refused: a skill of the agent CLI itself
+/// (`read_only_skill`); a write that would land, through a link, in Codeg's
+/// store (`store_link_read_only` — a pack's, Harness's or Custom skill is
+/// changed in Codeg, or copied into a Custom skill, never through an agent's
+/// link); and, with `create`, an id that anything in the scope's directories
+/// or in Codeg's store already uses (`id_taken`). Without `create` (an older
+/// client that cannot say which it means) an existing skill is updated, as
+/// before. `SKILL.md` is replaced in one step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn acp_save_agent_skill_core(
+    emitter: &EventEmitter,
     agent_type: AgentType,
     scope: AgentSkillScope,
     skill_id: String,
     content: String,
     workspace_path: Option<String>,
     layout: Option<AgentSkillLayout>,
-) -> Result<AgentSkillItem, AcpError> {
-    let Some(spec) = skill_storage_spec(agent_type) else {
-        return Err(AcpError::protocol(format!(
-            "{agent_type} skills are not supported in Settings yet"
-        )));
+    create: bool,
+) -> Result<AgentSkillItem, AppCommandError> {
+    let ctx = crate::skills::SkillsCtx::user();
+    // Checked now (an unsupported agent, a bad id), and worked out again
+    // under the lock.
+    skill_page_dirs(&ctx, agent_type, scope, &skill_id, workspace_path.as_deref())?;
+    let id = skill_id.clone();
+    let target = move || {
+        skill_page_dirs(
+            &crate::skills::SkillsCtx::user(),
+            agent_type,
+            scope,
+            &id,
+            workspace_path.as_deref(),
+        )
     };
-    let id = validate_skill_id(&skill_id)?;
-    let dirs = scoped_skill_dirs(agent_type, scope, workspace_path.as_deref())?;
-    let preferred_dir = preferred_scope_skill_dir(agent_type, scope, workspace_path.as_deref())?;
+    acp_save_agent_skill_in(
+        &ctx,
+        emitter,
+        agent_type,
+        scope,
+        skill_id,
+        content,
+        &target,
+        layout,
+        create,
+    )
+    .await
+}
 
-    fs::create_dir_all(&preferred_dir)
-        .map_err(|e| AcpError::protocol(format!("failed to create skills directory: {e}")))?;
+/// [`acp_save_agent_skill_core`] into the directories `target` names, with
+/// the store, lock and agents of `ctx`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn acp_save_agent_skill_in(
+    ctx: &crate::skills::SkillsCtx,
+    emitter: &EventEmitter,
+    agent_type: AgentType,
+    scope: AgentSkillScope,
+    skill_id: String,
+    content: String,
+    target: &SkillPageDirsFn<'_>,
+    layout: Option<AgentSkillLayout>,
+    create: bool,
+) -> Result<AgentSkillItem, AppCommandError> {
+    use crate::skills::model::codes;
+    let id = validate_skill_id(&skill_id).map_err(skill_page_input_error)?;
+    let store = ctx.store.clone();
 
-    let existing = locate_existing_skill_across_dirs(&dirs, spec.kind, &id, scope);
+    let _guard = ctx.lock().await.map_err(AppCommandError::from)?;
+
+    // Who reads which folder, as it is now that no other writer can change
+    // anything.
+    let target = target()?;
+    if target.dirs.is_empty() {
+        return Err(skill_page_input_error(AcpError::protocol(
+            "no skill directory resolved for this agent",
+        )));
+    }
+    // A new skill goes into the first directory only this agent reads (Cline:
+    // `~/.cline/skills`, not the `~/.agents/skills` it reads first), never a
+    // folder of the agent CLI's own: never where it would show up for other
+    // agents unasked, nor where the agent's CLI keeps its bundled skills.
+    let own_dir = target.own_dir().cloned();
+    let SkillPageDirs {
+        kind,
+        dirs,
+        shared_with,
+        read_only,
+    } = target;
+
+    if create {
+        let flat = matches!(kind, SkillStorageKind::SkillDirectoryOrMarkdownFile);
+        let taken = dirs
+            .iter()
+            .flat_map(|dir| {
+                let mut candidates = vec![dir.join(&id)];
+                if flat {
+                    candidates.push(dir.join(format!("{id}.md")));
+                }
+                candidates
+            })
+            .chain(std::iter::once(store.join(&id)))
+            .find(|path| fs::symlink_metadata(path).is_ok());
+        if let Some(path) = taken {
+            return Err(skill_page_error(
+                AppCommandError::already_exists(format!(
+                    "a skill named '{id}' already exists at {}",
+                    path.display()
+                )),
+                codes::ID_TAKEN,
+                Some(path.to_string_lossy().into_owned()),
+            ));
+        }
+    }
+
+    let existing = locate_existing_skill_across_dirs(&dirs, kind, &id, scope);
     if let Some(ref item) = existing {
-        if is_read_only_skill_path(agent_type, Path::new(&item.path)) {
-            return Err(AcpError::protocol(format!(
-                "skill '{id}' is a built-in system skill and cannot be modified"
-            )));
+        let in_read_only_dir = Path::new(&item.path).parent().is_some_and(|parent| {
+            dirs.iter()
+                .zip(&read_only)
+                .any(|(dir, read_only)| *read_only && dir.as_path() == parent)
+        });
+        if in_read_only_dir || is_read_only_skill_path(agent_type, Path::new(&item.path)) {
+            return Err(skill_page_error(
+                AppCommandError::permission_denied(format!(
+                    "skill '{id}' is a built-in system skill and cannot be modified"
+                )),
+                codes::READ_ONLY_SKILL,
+                None,
+            ));
         }
     }
     let mut skill = if let Some(item) = existing {
         item
     } else {
-        let new_layout = match spec.kind {
+        let Some(preferred_dir) = own_dir else {
+            // Every folder is read by other agents too, or is the CLI's own.
+            let mut others: Vec<AgentType> = shared_with.into_iter().flatten().collect();
+            others.sort();
+            others.dedup();
+            return Err(skill_page_error(
+                AppCommandError::invalid_input(format!(
+                    "{agent_type} has no skill folder of its own to put a new skill in (other agents read {}: {})",
+                    dirs[0].display(),
+                    agent_list(&others)
+                )),
+                codes::NO_OWN_DIRECTORY,
+                Some(agent_list(&others)),
+            ));
+        };
+        let new_layout = match kind {
             SkillStorageKind::SkillDirectoryOnly => AgentSkillLayout::SkillDirectory,
             SkillStorageKind::SkillDirectoryOrMarkdownFile => {
                 layout.unwrap_or(AgentSkillLayout::MarkdownFile)
@@ -15718,54 +16881,359 @@ pub async fn acp_save_agent_skill(
 
     let skill_path = PathBuf::from(&skill.path);
     let content_path = skill_content_path(skill.layout, &skill_path);
-
-    if skill.layout == AgentSkillLayout::SkillDirectory {
-        fs::create_dir_all(&skill_path).map_err(|e| {
-            AcpError::protocol(format!(
-                "failed to create skill directory '{}': {e}",
-                skill.path
-            ))
-        })?;
-    } else if let Some(parent) = content_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            AcpError::protocol(format!("failed to create skill parent directory: {e}"))
-        })?;
+    // Through a link into Codeg's store, the write would change Codeg's copy
+    // for every agent linked to it.
+    if crate::skills::fsio::resolves_into(&content_path, &store) {
+        return Err(skill_page_error(
+            AppCommandError::permission_denied(format!(
+                "'{id}' is Codeg's skill, linked here from its skill store; change it in Codeg, or copy it into a Custom skill"
+            )),
+            codes::STORE_LINK_READ_ONLY,
+            Some(content_path.to_string_lossy().into_owned()),
+        ));
     }
 
-    fs::write(&content_path, content)
-        .map_err(|e| AcpError::protocol(format!("failed to write skill content: {e}")))?;
+    let io_failure = |what: &str, err: std::io::Error| {
+        skill_page_error(
+            AppCommandError::io_error(format!("{what}: {err}")),
+            codes::IO_ERROR,
+            Some(err.to_string()),
+        )
+    };
+    if skill.layout == AgentSkillLayout::SkillDirectory {
+        fs::create_dir_all(&skill_path)
+            .map_err(|e| io_failure("failed to create skill directory", e))?;
+    } else if let Some(parent) = content_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| io_failure("failed to create skill parent directory", e))?;
+    }
+
+    crate::skills::fsio::write_content_atomic(&content_path, content.as_bytes())
+        .map_err(|e| io_failure("failed to write skill content", e))?;
 
     skill.description = read_skill_description(&content_path);
-
+    crate::skills::world::annotate_items(&store, std::slice::from_mut(&mut skill));
+    crate::skills::announce(
+        emitter,
+        [crate::skills::model::ChangedKind::AgentSkills],
+        skill_page_readers(ctx, &skill_path, agent_type),
+    );
     Ok(skill)
 }
 
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+/// [`acp_save_agent_skill_core`] with the older arguments (an update when the
+/// skill exists), announcing nothing — what this module's tests call.
+#[cfg(test)]
+pub async fn acp_save_agent_skill(
+    agent_type: AgentType,
+    scope: AgentSkillScope,
+    skill_id: String,
+    content: String,
+    workspace_path: Option<String>,
+    layout: Option<AgentSkillLayout>,
+) -> Result<AgentSkillItem, AcpError> {
+    acp_save_agent_skill_core(
+        &EventEmitter::Noop,
+        agent_type,
+        scope,
+        skill_id,
+        content,
+        workspace_path,
+        layout,
+        false,
+    )
+    .await
+    .map_err(|e| AcpError::protocol(e.message))
+}
+
+/// What deleting one of an agent's skills does — or, with `preflight`,
+/// would do (snake_case on the wire).
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillPageDeleteResult {
+    /// The entry was deleted (`false` for a preflight).
+    pub deleted: bool,
+    /// The entry: a folder, a flat `.md`, a link or a broken link.
+    pub path: String,
+    /// `folder` | `file` | `link` | `broken_link`.
+    pub kind: &'static str,
+    /// The OTHER agents that read the directory it is in, and lose it too.
+    pub shared_with: Vec<AgentType>,
+    /// Present iff `shared_with` is not empty: the acknowledgement of exactly
+    /// these effects, to send back with the real delete.
+    pub ack: Option<String>,
+}
+
+/// How a Skills page delete is confirmed: the same discipline as
+/// `skills_apply_links` — a delete in a directory other agents read needs the
+/// `ack` its preflight returned.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SkillPageDeleteConfirm {
+    pub preflight: bool,
+    pub ack: Option<String>,
+}
+
+/// Delete one of an agent's skills (the Skills page), under the skills lock.
+/// An entry that is a link — Codeg's or not — loses only the link; a broken
+/// link under the name can be deleted too. A skill of the agent CLI itself is
+/// refused (`read_only_skill`). In a directory other agents read, every one
+/// of them loses it: the real delete then needs the `ack` of a preflight
+/// (`acknowledgement_required`, or `effects_changed` when the effects are no
+/// longer those acknowledged; `i18n_params.detail` = those agents).
+pub(crate) async fn acp_delete_agent_skill_core(
+    emitter: &EventEmitter,
+    agent_type: AgentType,
+    scope: AgentSkillScope,
+    skill_id: String,
+    workspace_path: Option<String>,
+    confirm: SkillPageDeleteConfirm,
+) -> Result<SkillPageDeleteResult, AppCommandError> {
+    let ctx = crate::skills::SkillsCtx::user();
+    // Checked now, and worked out again under the lock.
+    skill_page_dirs(&ctx, agent_type, scope, &skill_id, workspace_path.as_deref())?;
+    let id = skill_id.clone();
+    let target = move || {
+        skill_page_dirs(
+            &crate::skills::SkillsCtx::user(),
+            agent_type,
+            scope,
+            &id,
+            workspace_path.as_deref(),
+        )
+    };
+    acp_delete_agent_skill_in(&ctx, emitter, agent_type, scope, skill_id, &target, confirm).await
+}
+
+/// [`acp_delete_agent_skill_core`] in the directories `target` names, with
+/// the store, lock and agents of `ctx`.
+pub(crate) async fn acp_delete_agent_skill_in(
+    ctx: &crate::skills::SkillsCtx,
+    emitter: &EventEmitter,
+    agent_type: AgentType,
+    scope: AgentSkillScope,
+    skill_id: String,
+    target: &SkillPageDirsFn<'_>,
+    confirm: SkillPageDeleteConfirm,
+) -> Result<SkillPageDeleteResult, AppCommandError> {
+    use crate::skills::model::codes;
+    let id = validate_skill_id(&skill_id).map_err(skill_page_input_error)?;
+
+    // A preflight reads; the real delete holds the lock from here on.
+    let _guard = if confirm.preflight {
+        None
+    } else {
+        Some(ctx.lock().await.map_err(AppCommandError::from)?)
+    };
+    // Who reads the folder, as it is now: the `ack` is checked against the
+    // agents that lose the skill at the moment it goes, not those of when
+    // the request came in (another agent may have started reading the
+    // folder while this one waited for the lock).
+    let target = target()?;
+
+    let skill_path = match locate_existing_skill_across_dirs(&target.dirs, target.kind, &id, scope)
+    {
+        Some(skill) => PathBuf::from(skill.path),
+        None => target
+            .dirs
+            .iter()
+            .map(|dir| dir.join(&id))
+            .find(|path| {
+                fs::symlink_metadata(path)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| {
+                skill_page_error(
+                    AppCommandError::not_found(format!("skill not found: {id}")),
+                    codes::NOT_FOUND,
+                    None,
+                )
+            })?,
+    };
+    if is_read_only_skill_path(agent_type, &skill_path) {
+        return Err(skill_page_error(
+            AppCommandError::permission_denied(format!(
+                "skill '{id}' is a built-in system skill and cannot be deleted"
+            )),
+            codes::READ_ONLY_SKILL,
+            None,
+        ));
+    }
+    // A Harness plugin's member skill changes only with the plugin.
+    if let Some(plugin) = crate::skills::owned::plugin_of_entry(ctx, &skill_path) {
+        return Err(skill_page_error(
+            AppCommandError::permission_denied(format!(
+                "'{id}' is the Harness plugin {plugin}'s skill; it changes only with the plugin"
+            )),
+            codes::PLUGIN_OWNED,
+            Some(plugin),
+        ));
+    }
+    let kind = match crate::skills::link::inspect(&skill_path) {
+        crate::skills::link::RawEntry::Link { resolved: None, .. } => "broken_link",
+        crate::skills::link::RawEntry::Link { .. } => "link",
+        crate::skills::link::RawEntry::Dir => "folder",
+        _ => "file",
+    };
+    let mut others = target.others_reading(&skill_path);
+    others.sort();
+    others.dedup();
+    let token = (!others.is_empty()).then(|| {
+        crate::commands::mcp_engine::fsio::sha256_hex(
+            format!(
+                "skills-page-delete/1\n{}\n{}\n{kind}\n{}",
+                agent_type.as_wire(),
+                skill_path.to_string_lossy(),
+                agent_list(&others)
+            )
+            .as_bytes(),
+        )
+    });
+    let mut result = SkillPageDeleteResult {
+        deleted: false,
+        path: skill_path.to_string_lossy().into_owned(),
+        kind,
+        shared_with: others.clone(),
+        ack: token.clone(),
+    };
+    if confirm.preflight {
+        return Ok(result);
+    }
+    if let Some(token) = &token {
+        if confirm.ack.as_deref() != Some(token.as_str()) {
+            let code = if confirm.ack.is_some() {
+                codes::EFFECTS_CHANGED
+            } else {
+                codes::ACKNOWLEDGEMENT_REQUIRED
+            };
+            return Err(skill_page_error(
+                AppCommandError::invalid_input(format!(
+                    "{} is in a folder {} also read: deleting it deletes it for them too. Preflight the delete and send back its ack",
+                    skill_path.display(),
+                    agent_list(&others)
+                )),
+                code,
+                Some(agent_list(&others)),
+            ));
+        }
+    }
+    let readers = skill_page_readers(ctx, &skill_path, agent_type);
+    remove_skill_entry(&skill_path).map_err(|e| {
+        skill_page_error(
+            AppCommandError::io_error(format!("failed to delete skill entry: {e}")),
+            codes::REMOVE_FAILED,
+            Some(e.to_string()),
+        )
+    })?;
+    // Codeg's link or copy: off the record too.
+    let mut record = crate::skills::record::LinkRecord::load(&ctx.store);
+    let codeg = record.remove(&skill_path).is_some();
+    if codeg {
+        if let Err(err) = record.save(&ctx.store) {
+            tracing::warn!("[Skills] could not update the link record: {err}");
+        }
+    }
+    let mut kinds = vec![crate::skills::model::ChangedKind::AgentSkills];
+    if codeg {
+        kinds.push(crate::skills::model::ChangedKind::Links);
+    }
+    crate::skills::announce(emitter, kinds, readers);
+    result.deleted = true;
+    Ok(result)
+}
+
+/// [`acp_delete_agent_skill_core`] announcing nothing — what this module's
+/// tests call.
+#[cfg(test)]
 pub async fn acp_delete_agent_skill(
     agent_type: AgentType,
     scope: AgentSkillScope,
     skill_id: String,
     workspace_path: Option<String>,
 ) -> Result<(), AcpError> {
-    let Some(spec) = skill_storage_spec(agent_type) else {
-        return Err(AcpError::protocol(format!(
-            "{agent_type} skills are not supported in Settings yet"
-        )));
-    };
-    let id = validate_skill_id(&skill_id)?;
-    let dirs = scoped_skill_dirs(agent_type, scope, workspace_path.as_deref())?;
+    acp_delete_agent_skill_core(
+        &EventEmitter::Noop,
+        agent_type,
+        scope,
+        skill_id,
+        workspace_path,
+        SkillPageDeleteConfirm::default(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| AcpError::protocol(e.message))
+}
 
-    let skill = locate_existing_skill_across_dirs(&dirs, spec.kind, &id, scope)
-        .ok_or_else(|| AcpError::protocol(format!("skill not found: {id}")))?;
-    if is_read_only_skill_path(agent_type, Path::new(&skill.path)) {
-        return Err(AcpError::protocol(format!(
-            "skill '{id}' is a built-in system skill and cannot be deleted"
-        )));
+/// The Skills page's three commands as the desktop registers them. The
+/// shared functions above take no app handle; these add what the page can
+/// pass beside the older arguments (`include_broken`, `create`) and announce
+/// `skills://changed`.
+#[cfg(feature = "tauri-runtime")]
+pub mod skill_page {
+    use super::*;
+
+    #[tauri::command]
+    pub async fn acp_list_agent_skills(
+        agent_type: AgentType,
+        workspace_path: Option<String>,
+        include_broken: Option<bool>,
+    ) -> Result<AgentSkillsListResult, AcpError> {
+        super::acp_list_agent_skills_with(
+            agent_type,
+            workspace_path,
+            include_broken.unwrap_or(false),
+        )
+        .await
     }
-    let skill_path = PathBuf::from(&skill.path);
-    remove_skill_entry(&skill_path)
-        .map_err(|e| AcpError::protocol(format!("failed to delete skill entry: {e}")))?;
-    Ok(())
+
+    #[allow(clippy::too_many_arguments)]
+    #[tauri::command]
+    pub async fn acp_save_agent_skill(
+        agent_type: AgentType,
+        scope: AgentSkillScope,
+        skill_id: String,
+        content: String,
+        workspace_path: Option<String>,
+        layout: Option<AgentSkillLayout>,
+        create: Option<bool>,
+        app: tauri::AppHandle,
+    ) -> Result<AgentSkillItem, AppCommandError> {
+        super::acp_save_agent_skill_core(
+            &EventEmitter::from_app(&app),
+            agent_type,
+            scope,
+            skill_id,
+            content,
+            workspace_path,
+            layout,
+            create.unwrap_or(false),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tauri::command]
+    pub async fn acp_delete_agent_skill(
+        agent_type: AgentType,
+        scope: AgentSkillScope,
+        skill_id: String,
+        workspace_path: Option<String>,
+        preflight: Option<bool>,
+        ack: Option<String>,
+        app: tauri::AppHandle,
+    ) -> Result<SkillPageDeleteResult, AppCommandError> {
+        super::acp_delete_agent_skill_core(
+            &EventEmitter::from_app(&app),
+            agent_type,
+            scope,
+            skill_id,
+            workspace_path,
+            SkillPageDeleteConfirm {
+                preflight: preflight.unwrap_or(false),
+                ack,
+            },
+        )
+        .await
+    }
 }
 
 /// The plugins OpenCode's global config declares (`plugins`, plus 1.x
@@ -16072,13 +17540,16 @@ mod opencode_skills_tests {
     fn opencode_skill_roots_follow_its_config_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let (xdg, own) = (tmp.path().join("xdg"), tmp.path().join("own"));
-        let shared = home_dir_or_default().join(".agents").join("skills");
+        // `~/.agents/skills` is read under `temp_env`'s lock, like the spec:
+        // another test may be pointing HOME at a home of its own meanwhile.
+        let shared = || home_dir_or_default().join(".agents").join("skills");
         temp_env::with_vars(
             [
                 ("OPENCODE_CONFIG_DIR", None::<&Path>),
                 ("XDG_CONFIG_HOME", Some(xdg.as_path())),
             ],
             || {
+                let shared = shared();
                 let spec = skill_storage_spec(AgentType::OpenCode).expect("OpenCode has a store");
                 assert_eq!(spec.kind, SkillStorageKind::SkillDirectoryOrMarkdownFile);
                 assert_eq!(
@@ -16101,6 +17572,7 @@ mod opencode_skills_tests {
                 ("XDG_CONFIG_HOME", Some(xdg.as_path())),
             ],
             || {
+                let shared = shared();
                 let spec = skill_storage_spec(AgentType::OpenCode).expect("OpenCode has a store");
                 assert_eq!(
                     spec.global_dirs,
@@ -16117,7 +17589,15 @@ mod opencode_skills_tests {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("repo");
         let config = tmp.path().join("config");
-        temp_env::async_with_vars([("OPENCODE_CONFIG_DIR", Some(config.as_path()))], async {
+        // A home of the test's own too: a save consults Codeg's skill store.
+        let home = tmp.path().join("home");
+        temp_env::async_with_vars(
+            [
+                ("OPENCODE_CONFIG_DIR", Some(config.as_path())),
+                ("HOME", Some(home.as_path())),
+                ("USERPROFILE", Some(home.as_path())),
+            ],
+            async {
             write_skill(&workspace.join(".opencode/skills"), "bundle", "a bundle");
             fs::create_dir_all(workspace.join(".opencode/skill")).unwrap();
             fs::write(workspace.join(".opencode/skill/flat.md"), "a flat file").unwrap();
@@ -16821,6 +18301,114 @@ mod tests {
         // same path serves built-ins, which can never declare a probe.
         let version = system_probed_version(AgentType::Custom("probe-e2e-test"), &bin, None).await;
         assert_eq!(version.as_deref(), Some("1.2.3"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qoder_version_cache_distinguishes_entries_and_refreshes_after_a_change() {
+        use crate::acp::qoder::{QoderInstallKind, QoderWindowsLaunch};
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("version.sh");
+        std::fs::write(
+            &entry,
+            "printf x >> \"${0%/*}/probes\"\nprintf '1.2.3\\n'\n",
+        )
+        .unwrap();
+        let mut launch = QoderWindowsLaunch {
+            program: PathBuf::from("/bin/sh"),
+            prefix_args: vec![entry.clone().into_os_string()],
+            kind: QoderInstallKind::NpmPackage,
+        };
+        for _ in 0..2 {
+            assert_eq!(qoder_probed_version(&launch).await.as_deref(), Some("1.2.3"));
+        }
+        assert_eq!(std::fs::read(dir.path().join("probes")).unwrap(), b"x");
+        // A different file length makes invalidation deterministic even on a
+        // filesystem with coarse timestamps.
+        std::fs::write(
+            &entry,
+            "printf x >> \"${0%/*}/probes\"\nprintf '10.20.30\\n'\n",
+        )
+        .unwrap();
+        assert_eq!(qoder_probed_version(&launch).await.as_deref(), Some("10.20.30"));
+        assert_eq!(std::fs::read(dir.path().join("probes")).unwrap(), b"xx");
+        let other = dir.path().join("other.sh");
+        std::fs::write(&other, "printf '4.5.6\\n'\n").unwrap();
+        launch.prefix_args = vec![other.into_os_string()];
+        assert_eq!(qoder_probed_version(&launch).await.as_deref(), Some("4.5.6"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qoder_version_cache_also_caches_failed_probes() {
+        use crate::acp::qoder::{QoderInstallKind, QoderWindowsLaunch};
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("failing.sh");
+        std::fs::write(&entry, "printf x >> \"${0%/*}/probes\"\nexit 1\n").unwrap();
+        let launch = QoderWindowsLaunch {
+            program: PathBuf::from("/bin/sh"),
+            prefix_args: vec![entry.into_os_string()],
+            kind: QoderInstallKind::NpmPackage,
+        };
+        for _ in 0..2 {
+            assert_eq!(qoder_probed_version(&launch).await, None);
+        }
+        assert_eq!(std::fs::read(dir.path().join("probes")).unwrap(), b"x");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn qoder_detection_and_diagnostics_probe_the_selected_cli_before_npm() {
+        let node = resolve_command_on_path("node").expect("the fixture needs a real node");
+        let output = crate::process::tokio_command(&node)
+            .arg("--version")
+            .output()
+            .await
+            .unwrap();
+        let expected = extract_version_token(&String::from_utf8_lossy(&output.stdout)).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("qoder.cmd"),
+            "@echo off\r\nset \"DISPATCHER=%~dp0qoder-dispatcher.ps1\"\r\npowershell.exe -File \"%DISPATCHER%\" -- %*\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("npm.cmd"),
+            "@echo off\r\necho {\"dependencies\":{\"@qoder-ai/qodercli\":{\"version\":\"0.0.1\"}}}\r\n",
+        )
+        .unwrap();
+        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+        let test_path = std::env::join_paths(
+            std::iter::once(root.path().to_path_buf())
+                .chain(std::env::split_paths(&inherited_path)),
+        )
+        .unwrap();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        // A real native executable answers --version, while the competing npm
+        // metadata deliberately describes a different version. The dispatcher
+        // selects the executable through its supported override.
+        temp_env::async_with_vars(
+            [
+                ("PATH", Some(test_path.as_os_str())),
+                ("QODER_CLI_BIN", Some(node.as_os_str())),
+            ],
+            async {
+                assert_eq!(
+                    detect_npm_global_version("@qoder-ai/qodercli")
+                        .await
+                        .as_deref(),
+                    Some("0.0.1")
+                );
+                assert_eq!(
+                    detect_local_version(AgentType::Qoder).await.as_deref(),
+                    Some(expected.as_str())
+                );
+                let diag = collect_agent_diag(&db, AgentType::Qoder, None).await;
+                assert_eq!(diag.detected_version.as_deref(), Some(expected.as_str()));
+                assert!(diag.direct_version_probe);
+            },
+        )
+        .await;
     }
 
     #[cfg(unix)]
@@ -19928,6 +21516,56 @@ echo {"id":"codeg-models","type":"response","command":"get_available_models","su
         );
     }
 
+    /// The settings writers that replace a file the MCP page also edits take
+    /// the MCP write lock (`commands::mcp_engine::lock`): while another
+    /// writer holds it they write nothing, and they go ahead once it is let
+    /// go. Qoder's `settings.json`, OpenCode's config and its plugin list
+    /// stand for the rest here — theirs are the files an environment
+    /// variable can move into a temp directory.
+    #[test]
+    fn settings_writers_wait_for_the_mcp_write_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let qoder = tmp.path().join("qoder");
+        let opencode = tmp.path().join("opencode");
+        temp_env::with_vars(
+            [
+                ("QODER_CONFIG_DIR", Some(qoder.as_path())),
+                ("OPENCODE_CONFIG_DIR", Some(opencode.as_path())),
+            ],
+            || {
+                let held = crate::commands::mcp_engine::lock::acquire_blocking().expect("lock");
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let writers = std::thread::spawn(move || {
+                    let outcome = persist_qoder_settings("{\"a\": 1}")
+                        .and_then(|()| persist_opencode_config_text("{\"model\": \"a/b\"}"))
+                        .and_then(|()| {
+                            opencode_plugins::add_plugin("some-plugin")
+                                .map(|_| ())
+                                .map_err(AcpError::Protocol)
+                        });
+                    let _ = done_tx.send(());
+                    outcome
+                });
+                assert!(
+                    done_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+                    "a writer went ahead while the lock was someone else's"
+                );
+                assert!(!qoder.join("settings.json").exists());
+                assert!(!opencode.join("opencode.json").exists());
+
+                drop(held);
+                writers.join().expect("join").expect("the writers finish");
+                assert_eq!(
+                    fs::read_to_string(qoder.join("settings.json")).expect("qoder"),
+                    "{\"a\": 1}\n"
+                );
+                let config = fs::read_to_string(opencode.join("opencode.json")).expect("opencode");
+                assert!(config.contains("\"a/b\""), "{config}");
+                assert!(config.contains("some-plugin"), "{config}");
+            },
+        );
+    }
+
     #[test]
     fn codex_config_projection_tracks_model_provider_for_fingerprint() {
         // Two configs sharing one base_url but naming different providers must
@@ -20189,13 +21827,26 @@ wire_api = "chat"
         std::fs::create_dir_all(&saved).expect("create skill dir");
         std::fs::write(saved.join("SKILL.md"), "---\nname: demo\n---\nbody\n")
             .expect("write SKILL.md");
-        let listed = tokio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(acp_list_agent_skills(
-                AgentType::DeepSeek,
-                Some(nested.to_string_lossy().to_string()),
-            ))
-            .expect("list skills");
+        // Under a home of the test's own: the listing also reads Codeg's skill
+        // store (who owns each skill), which must not be the real one.
+        let home = tmp.path().join("home");
+        let listed = temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("USERPROFILE", Some(home.as_os_str())),
+                ("DSH_HOME", None),
+                ("DSH_AGENTS_HOME", None),
+            ],
+            || {
+                tokio::runtime::Runtime::new()
+                    .expect("runtime")
+                    .block_on(acp_list_agent_skills(
+                        AgentType::DeepSeek,
+                        Some(nested.to_string_lossy().to_string()),
+                    ))
+            },
+        )
+        .expect("list skills");
         assert!(
             listed.skills.iter().any(|s| s.id == "demo"),
             "skill saved at the git root must be listed from a nested workspace: {:?}",
@@ -20255,13 +21906,25 @@ wire_api = "chat"
         std::fs::create_dir_all(&saved).expect("create skill dir");
         std::fs::write(saved.join("SKILL.md"), "---\nname: demo\n---\nbody\n")
             .expect("write SKILL.md");
-        let listed = tokio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(acp_list_agent_skills(
-                AgentType::KimiCode,
-                Some(nested.to_string_lossy().to_string()),
-            ))
-            .expect("list skills");
+        // Under a home of the test's own: the listing also reads Codeg's skill
+        // store (who owns each skill), which must not be the real one.
+        let home = tmp.path().join("home");
+        let listed = temp_env::with_vars(
+            [
+                ("HOME", Some(home.as_os_str())),
+                ("USERPROFILE", Some(home.as_os_str())),
+                ("KIMI_CODE_HOME", None),
+            ],
+            || {
+                tokio::runtime::Runtime::new()
+                    .expect("runtime")
+                    .block_on(acp_list_agent_skills(
+                        AgentType::KimiCode,
+                        Some(nested.to_string_lossy().to_string()),
+                    ))
+            },
+        )
+        .expect("list skills");
         assert!(
             listed.skills.iter().any(|s| s.id == "demo"),
             "skill saved at the git root must be listed from a nested workspace: {:?}",
@@ -20815,7 +22478,7 @@ wire_api = "chat"
         use crate::acp::claude_model_picker::{decode, LAUNCH_KEY};
         use crate::db::entities::agent_setting;
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
-        let setting = |provider: Option<i32>| agent_setting::Model {
+        let setting = |provider: Option<(i32, &str)>| agent_setting::Model {
             id: 1,
             agent_type: "claude_code".to_string(),
             registry_id: "claude-code".to_string(),
@@ -20823,7 +22486,9 @@ wire_api = "chat"
             sort_order: 0,
             installed_version: None,
             env_json: None,
-            model_provider_id: provider,
+            model_provider_id: provider.map(|(id, _)| id),
+            model_provider_protocol: provider.map(|_| "anthropic_messages".to_string()),
+            model_provider_model: provider.map(|(_, model)| model.to_string()),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
@@ -20853,34 +22518,35 @@ wire_api = "chat"
             Some(vec!["glm-5.2".to_string(), "kimi-k3".to_string()])
         );
 
-        let provider = model_provider_service::create(
+        let provider = model_provider_service::create_single(
             &db.conn,
-            "Relay".to_string(),
-            "https://relay.example".to_string(),
-            "sk".to_string(),
-            "claude_code".to_string(),
-            Some(r#"{"main":"qwen-4","pickerModels":["qwen-4"]}"#.to_string()),
+            "Relay",
+            crate::models::model_provider::ProviderProtocol::AnthropicMessages,
+            "https://relay.example",
+            "sk",
         )
-        .await
-        .unwrap();
+        .await;
         let mut env = gateway();
-        apply_claude_model_picker_env(Some(&setting(Some(provider.id))), &mut env, &db.conn).await;
+        apply_claude_model_picker_env(
+            Some(&setting(Some((
+                provider.id,
+                r#"{"main":"qwen-4","pickerModels":["qwen-4"]}"#,
+            )))),
+            &mut env,
+            &db.conn,
+        )
+        .await;
         assert_eq!(picked(&env), Some(vec!["qwen-4".to_string()]));
 
-        // A bound provider without picker ids adds none, the panel's included.
-        let bare = model_provider_service::create(
-            &db.conn,
-            "Bare".to_string(),
-            "https://relay.example".to_string(),
-            "sk".to_string(),
-            "claude_code".to_string(),
-            Some(r#"{"main":"qwen-4"}"#.to_string()),
-        )
-        .await
-        .unwrap();
+        // A binding without picker ids adds none, the panel's included.
         let mut env = gateway();
         env.insert(LAUNCH_KEY.to_string(), "[\"slipped\"]".to_string());
-        apply_claude_model_picker_env(Some(&setting(Some(bare.id))), &mut env, &db.conn).await;
+        apply_claude_model_picker_env(
+            Some(&setting(Some((provider.id, r#"{"main":"qwen-4"}"#)))),
+            &mut env,
+            &db.conn,
+        )
+        .await;
         assert_eq!(picked(&env), None);
 
         // Against Anthropic's own API (no gateway), none are added.
@@ -20914,6 +22580,7 @@ wire_api = "chat"
         use crate::web::event_bridge::EventEmitter;
 
         let mgr = ConnectionManager::new();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
         mgr.insert_test_connection("c1", AgentType::ClaudeCode, None, EventEmitter::Noop)
             .await;
         {
@@ -20923,10 +22590,16 @@ wire_api = "chat"
             s.event_seq = 7;
         }
 
-        let info = acp_find_connection_for_conversation_core(&mgr, 42, None, AgentType::ClaudeCode)
-            .await
-            .expect("ok")
-            .expect("a live connection is bound to conversation 42");
+        let info = acp_find_connection_for_conversation_core(
+            &mgr,
+            &db.conn,
+            42,
+            None,
+            AgentType::ClaudeCode,
+        )
+        .await
+        .expect("ok")
+        .expect("a live connection is bound to conversation 42");
         assert_eq!(info.connection_id, "c1");
         assert_eq!(info.event_seq, 7);
     }
@@ -20940,14 +22613,19 @@ wire_api = "chat"
         use crate::web::event_bridge::EventEmitter;
 
         let mgr = ConnectionManager::new();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
         mgr.insert_test_connection("c1", AgentType::ClaudeCode, None, EventEmitter::Noop)
             .await;
-        assert!(
-            acp_find_connection_for_conversation_core(&mgr, 999, None, AgentType::ClaudeCode)
-                .await
-                .expect("ok")
-                .is_none()
-        );
+        assert!(acp_find_connection_for_conversation_core(
+            &mgr,
+            &db.conn,
+            999,
+            None,
+            AgentType::ClaudeCode
+        )
+        .await
+        .expect("ok")
+        .is_none());
     }
 
     #[tokio::test]
@@ -20962,6 +22640,7 @@ wire_api = "chat"
         use crate::web::event_bridge::EventEmitter;
 
         let mgr = ConnectionManager::new();
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
         mgr.insert_test_connection("c1", AgentType::ClaudeCode, None, EventEmitter::Noop)
             .await;
         {
@@ -20974,16 +22653,23 @@ wire_api = "chat"
 
         // by-conversation misses, no session fallback → None.
         assert!(
-            acp_find_connection_for_conversation_core(&mgr, 42, None, AgentType::ClaudeCode)
-                .await
-                .expect("ok")
-                .is_none(),
+            acp_find_connection_for_conversation_core(
+                &mgr,
+                &db.conn,
+                42,
+                None,
+                AgentType::ClaudeCode
+            )
+            .await
+            .expect("ok")
+            .is_none(),
             "without a session_id fallback an unbound connection is undiscoverable"
         );
 
         // session fallback finds the live owner (matching agent_type).
         let info = acp_find_connection_for_conversation_core(
             &mgr,
+            &db.conn,
             42,
             Some("sess-abc"),
             AgentType::ClaudeCode,
@@ -20997,6 +22683,7 @@ wire_api = "chat"
         // a non-matching session id still misses.
         assert!(acp_find_connection_for_conversation_core(
             &mgr,
+            &db.conn,
             42,
             Some("other"),
             AgentType::ClaudeCode
@@ -21009,10 +22696,16 @@ wire_api = "chat"
         // (external_id is unique only per agent) — otherwise a viewer could
         // attach to the wrong agent's connection.
         assert!(
-            acp_find_connection_for_conversation_core(&mgr, 42, Some("sess-abc"), AgentType::Codex)
-                .await
-                .expect("ok")
-                .is_none(),
+            acp_find_connection_for_conversation_core(
+                &mgr,
+                &db.conn,
+                42,
+                Some("sess-abc"),
+                AgentType::Codex
+            )
+            .await
+            .expect("ok")
+            .is_none(),
             "external_id fallback must be scoped by agent_type"
         );
     }
@@ -21027,6 +22720,7 @@ wire_api = "chat"
         use crate::models::AgentType;
         use crate::web::event_bridge::EventEmitter;
 
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
         for terminal in [ConnectionStatus::Disconnected, ConnectionStatus::Error] {
             let mgr = ConnectionManager::new();
             mgr.insert_test_connection("c1", AgentType::ClaudeCode, None, EventEmitter::Noop)
@@ -21038,10 +22732,16 @@ wire_api = "chat"
                 s.status = terminal.clone();
             }
             assert!(
-                acp_find_connection_for_conversation_core(&mgr, 42, None, AgentType::ClaudeCode)
-                    .await
-                    .expect("ok")
-                    .is_none(),
+                acp_find_connection_for_conversation_core(
+                    &mgr,
+                    &db.conn,
+                    42,
+                    None,
+                    AgentType::ClaudeCode
+                )
+                .await
+                .expect("ok")
+                .is_none(),
                 "terminal status {terminal:?} must not be returned as a live connection"
             );
         }
@@ -21128,7 +22828,7 @@ wire_api = "chat"
     // version is also the recorded fallback when detection comes up empty.
     #[test]
     fn hermes_custom_version_spec_keeps_lifecycle_scripts_and_records_its_version() {
-        let spec = build_npm_install_spec("hermes-agent@0.23.0", Some("0.24.0")).unwrap();
+        let spec = build_npm_install_spec("hermes-agent@0.23.4", Some("0.24.0")).unwrap();
         assert_eq!(spec, "hermes-agent@0.24.0");
         assert!(npm_package_requires_scripts(&spec));
         assert!(npm_package_bootstraps_runtime(&spec));
@@ -23108,11 +24808,11 @@ wire_api = "chat"
     fn installs_name_the_packages_whose_scripts_npm_must_run() {
         for (specs, name) in [
             (
-                &["hermes-agent@0.23.0", "hermes-agent@0.24.0", "hermes-agent"][..],
+                &["hermes-agent@0.23.4", "hermes-agent@0.24.0", "hermes-agent"][..],
                 "hermes-agent",
             ),
             (
-                &["@xai-official/grok@1.0.77", "@xai-official/grok"][..],
+                &["@xai-official/grok@1.0.92", "@xai-official/grok"][..],
                 "@xai-official/grok",
             ),
         ] {
@@ -23130,23 +24830,23 @@ wire_api = "chat"
         // Every other agent keeps the user's own script policy, and so does a
         // package whose name only starts like one of those.
         for spec in [
-            "cline@3.0.74",
+            "cline@3.0.76",
             "@xai-official/grok-darwin-arm64@1.0.77",
             "hermes-agent-npm@1.0.0",
         ] {
             assert!(npm_run_scripts_args(spec).is_empty(), "{spec}");
         }
         // Grok's postinstall downloads nothing and leaves no runtime to check.
-        assert!(!npm_package_bootstraps_runtime("@xai-official/grok@1.0.77"));
+        assert!(!npm_package_bootstraps_runtime("@xai-official/grok@1.0.92"));
         assert_eq!(
-            hermes_npx_argv("hermes-agent@0.23.0", &["acp", "--setup"]),
+            hermes_npx_argv("hermes-agent@0.23.4", &["acp", "--setup"]),
             [
                 "npx",
                 "-y",
                 "--ignore-scripts=false",
                 "--allow-scripts=hermes-agent",
                 "--package",
-                "hermes-agent@0.23.0",
+                "hermes-agent@0.23.4",
                 "hermes",
                 "acp",
                 "--setup",
@@ -23173,7 +24873,7 @@ wire_api = "chat"
                     .expect("npx recipe must pin via --package");
                 assert_eq!(
                     argv.get(pkg_idx + 1).map(String::as_str),
-                    Some("hermes-agent@0.23.0")
+                    Some("hermes-agent@0.23.4")
                 );
                 assert_eq!(argv.get(pkg_idx + 2).map(String::as_str), Some("hermes"));
             } else {
@@ -23800,7 +25500,7 @@ model = "gpt"
             )
         };
 
-        let annotated = annotate_npm_bootstrap_failure("hermes-agent@0.23.0", download());
+        let annotated = annotate_npm_bootstrap_failure("hermes-agent@0.23.4", download());
         let text = annotated.to_string();
         assert!(text.contains("fetch failed"), "keeps the original error");
         assert!(text.contains("HTTP(S)_PROXY"), "adds the proxy hint");
@@ -23810,7 +25510,7 @@ model = "gpt"
         // whose postinstall codeg also runs but which downloads nothing.
         for other in [
             "@zed-industries/claude-code-acp",
-            "@xai-official/grok@1.0.77",
+            "@xai-official/grok@1.0.92",
         ] {
             let other = annotate_npm_bootstrap_failure(other, download());
             assert!(!other.to_string().contains("HTTP(S)_PROXY"));
@@ -23818,7 +25518,7 @@ model = "gpt"
 
         // A hermes failure that isn't a download stays untouched.
         let permissions = annotate_npm_bootstrap_failure(
-            "hermes-agent@0.23.0",
+            "hermes-agent@0.23.4",
             AcpError::Protocol("failed to install npm package globally: EACCES".to_string()),
         );
         assert!(!permissions.to_string().contains("HTTP(S)_PROXY"));
@@ -24551,6 +26251,43 @@ model = "gpt"
     }
 
     #[test]
+    fn binary_uninstall_refuses_only_when_the_user_install_is_all_there_is() {
+        let user = PathBuf::from("/home/u/.local/bin/agy");
+        // codeg had a copy: its removal is the whole uninstall.
+        assert!(binary_uninstall_left_user_install("X", true, Some(user.clone())).is_none());
+        // Nothing anywhere: clearing the (empty) cache is still a success, so a
+        // stale recorded version can be reset.
+        assert!(binary_uninstall_left_user_install("X", false, None).is_none());
+        // Only the user's own install: refuse, naming it.
+        let err = binary_uninstall_left_user_install("X", false, Some(user.clone()))
+            .expect("refused")
+            .to_string();
+        assert!(err.contains(&user.display().to_string()), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn antigravity_system_fallback_uses_agy_instead_of_the_desktop_launcher() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("AppData/Local/agy/bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("antigravity.exe"), "desktop launcher").unwrap();
+
+        let existing_agy = resolve_system_agent_binary("agy");
+        assert_eq!(
+            resolve_system_agent_binary_for_in(AgentType::Antigravity, "antigravity", home.path()),
+            existing_agy
+        );
+
+        let installed_cli = dir.join("agy.exe");
+        std::fs::write(&installed_cli, "CLI").unwrap();
+        assert_eq!(
+            resolve_system_agent_binary_for_in(AgentType::Antigravity, "antigravity", home.path()),
+            existing_agy.or(Some(installed_cli))
+        );
+    }
+
+    #[test]
     fn minimax_code_installer_discovery_finds_only_an_existing_launcher() {
         let home = tempfile::tempdir().unwrap();
         assert!(resolve_system_agent_installer_binary(
@@ -24606,21 +26343,23 @@ model = "gpt"
     #[tokio::test]
     async fn minimax_code_refuses_a_model_provider_binding() {
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
-        let provider = crate::db::service::model_provider_service::create(
+        let provider = crate::db::service::model_provider_service::create_single(
             &db.conn,
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            "k".to_string(),
-            "minimax_code".to_string(),
-            Some("unexpected-model".to_string()),
+            "p",
+            crate::models::model_provider::ProviderProtocol::OpenaiChat,
+            "https://example.test/v1",
+            "k",
         )
-        .await
-        .unwrap();
+        .await;
         let err = acp_update_agent_env_core(
             AgentType::MiniMaxCode,
             true,
             BTreeMap::new(),
-            Some(provider.id),
+            Some(ProviderBindingRequest {
+                provider_id: provider.id,
+                protocol: None,
+                model: Some("unexpected-model".to_string()),
+            }),
             &db,
             &EventEmitter::Noop,
         )
@@ -24643,6 +26382,446 @@ model = "gpt"
         );
     }
 
+    /// Antigravity binds a provider's OpenAI Chat endpoint first, its Gemini
+    /// one when asked: the launch points `agy acp`'s model gateway at it in
+    /// that format, the binding's default model is the CLI's, and declared
+    /// reasoning levels become the gateway's model list.
+    #[tokio::test]
+    async fn antigravity_binds_a_provider_as_its_model_gateway() {
+        use crate::models::model_provider::{ProviderEndpoint, ProviderProtocol};
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let gw = crate::db::service::model_provider_service::create(
+            &db.conn,
+            crate::db::service::model_provider_service::ProviderFields {
+                name: "GW".into(),
+                api_key: "sk-gw".into(),
+                endpoints: vec![
+                    ProviderEndpoint {
+                        protocol: ProviderProtocol::Gemini,
+                        base_url: "https://gw/gemini".into(),
+                    },
+                    ProviderEndpoint {
+                        protocol: ProviderProtocol::OpenaiChat,
+                        base_url: "https://gw/v1".into(),
+                    },
+                    ProviderEndpoint {
+                        protocol: ProviderProtocol::OpenaiResponses,
+                        base_url: "https://gw/responses".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let bind = |protocol: Option<ProviderProtocol>, model: &str| {
+            let db = &db;
+            let model = model.to_string();
+            async move {
+                acp_update_agent_env_core(
+                    AgentType::Antigravity,
+                    true,
+                    BTreeMap::from([("AGY_AUTH_METHOD".to_string(), "gemini-api-key".to_string())]),
+                    Some(ProviderBindingRequest {
+                        provider_id: gw.id,
+                        protocol,
+                        model: Some(model),
+                    }),
+                    db,
+                    &EventEmitter::Noop,
+                )
+                .await
+            }
+        };
+        let launch_of = |setting: crate::db::entities::agent_setting::Model| {
+            let db = &db;
+            async move {
+                let mut launch: BTreeMap<String, String> =
+                    serde_json::from_str(setting.env_json.as_deref().unwrap()).unwrap();
+                apply_model_provider_env(
+                    AgentType::Antigravity,
+                    Some(&setting),
+                    &mut launch,
+                    &db.conn,
+                )
+                .await;
+                launch
+            }
+        };
+        let stored = || async {
+            agent_setting_service::get_by_agent_type(&db.conn, AgentType::Antigravity)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        let err = bind(Some(ProviderProtocol::OpenaiResponses), "")
+            .await
+            .expect_err("antigravity does not talk Responses");
+        assert!(err.to_string().contains("cannot talk"), "{err}");
+        let err = bind(None, r#"{"models":[{"id":"a","levels":["minimal"]}]}"#)
+            .await
+            .expect_err("agy groups no such level");
+        assert!(err.to_string().contains("reasoning level"), "{err}");
+
+        // OpenAI Chat when none is named, with the declared levels.
+        bind(
+            None,
+            r#"{"default":"gemini-3.8-flash","models":[
+                {"id":"gemini-4-hydrogen","levels":["low","high"],"defaultLevel":"high"},
+                {"id":"gemini-3.8-flash"}
+            ]}"#,
+        )
+        .await
+        .unwrap();
+        let setting = stored().await;
+        assert_eq!(
+            setting.model_provider_protocol.as_deref(),
+            Some("openai_chat")
+        );
+        let env: BTreeMap<String, String> =
+            serde_json::from_str(setting.env_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            env.get("AGY_ACP_DEFAULT_MODEL").map(String::as_str),
+            Some("gemini-3.8-flash")
+        );
+        assert!(!env.contains_key("OPENAI_MODEL"), "{env:?}");
+        let launch = launch_of(setting).await;
+        for (key, value) in [
+            ("AGY_LLM_GATEWAY_URL", "https://gw/v1"),
+            ("AGY_LLM_GATEWAY_API_KEY", "sk-gw"),
+            ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai"),
+            (
+                "AGY_LLM_GATEWAY_MODELS",
+                "gemini-3.8-flash,gemini-4-hydrogen-high,gemini-4-hydrogen-low",
+            ),
+        ] {
+            assert_eq!(launch.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        // The Google key slot is the panel's, never the provider's.
+        assert!(!launch.contains_key("GEMINI_API_KEY"), "{launch:?}");
+
+        // The Gemini endpoint when asked; no level declared leaves the
+        // gateway's list alone, and the binding's format beats the raw env's.
+        bind(Some(ProviderProtocol::Gemini), "gemini-4-hydrogen")
+            .await
+            .unwrap();
+        let mut setting = stored().await;
+        let mut env: BTreeMap<String, String> =
+            serde_json::from_str(setting.env_json.as_deref().unwrap()).unwrap();
+        env.insert("AGY_LLM_GATEWAY_WIRE_PROTOCOL".into(), "openai".into());
+        setting.env_json = Some(serde_json::to_string(&env).unwrap());
+        let launch = launch_of(setting).await;
+        assert_eq!(
+            launch.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
+            Some("https://gw/gemini")
+        );
+        assert_eq!(
+            launch
+                .get("AGY_LLM_GATEWAY_WIRE_PROTOCOL")
+                .map(String::as_str),
+            Some("genai")
+        );
+        assert!(!launch.contains_key("AGY_LLM_GATEWAY_MODELS"), "{launch:?}");
+        assert_eq!(
+            launch.get("AGY_ACP_DEFAULT_MODEL").map(String::as_str),
+            Some("gemini-4-hydrogen")
+        );
+
+        // A moved endpoint reaches the saved env the same way.
+        crate::commands::model_provider::update_model_provider_core(
+            &db,
+            crate::commands::model_provider::ModelProviderUpdateInput {
+                id: gw.id,
+                endpoints: Some(vec![ProviderEndpoint {
+                    protocol: ProviderProtocol::Gemini,
+                    base_url: "https://gw2/gemini".into(),
+                }]),
+                ..Default::default()
+            },
+            &EventEmitter::Noop,
+        )
+        .await
+        .unwrap();
+        let env: BTreeMap<String, String> =
+            serde_json::from_str(stored().await.env_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            env.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
+            Some("https://gw2/gemini")
+        );
+        assert_eq!(
+            env.get("AGY_LLM_GATEWAY_API_KEY").map(String::as_str),
+            Some("sk-gw")
+        );
+        assert_eq!(
+            env.get("AGY_AUTH_METHOD").map(String::as_str),
+            Some("gemini-api-key")
+        );
+
+        // Moving the endpoint and clearing the key in one edit: the old key
+        // must not follow the binding to the new endpoint.
+        crate::commands::model_provider::update_model_provider_core(
+            &db,
+            crate::commands::model_provider::ModelProviderUpdateInput {
+                id: gw.id,
+                api_key: Some(String::new()),
+                endpoints: Some(vec![ProviderEndpoint {
+                    protocol: ProviderProtocol::Gemini,
+                    base_url: "https://gw3/gemini".into(),
+                }]),
+                ..Default::default()
+            },
+            &EventEmitter::Noop,
+        )
+        .await
+        .unwrap();
+        let setting = stored().await;
+        let env: BTreeMap<String, String> =
+            serde_json::from_str(setting.env_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            env.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
+            Some("https://gw3/gemini")
+        );
+        assert!(!env.contains_key("AGY_LLM_GATEWAY_API_KEY"), "{env:?}");
+        // The launch strips an inherited key rather than letting it through.
+        let launch = launch_of(setting).await;
+        assert_eq!(
+            launch.get("AGY_LLM_GATEWAY_API_KEY").map(String::as_str),
+            Some("")
+        );
+
+        // Turning the Gemini endpoint into an OpenAI Chat one at the same URL
+        // leaves Antigravity a format it talks: the edit goes through, and
+        // the binding moves to that format (and its declared levels stay).
+        bind(
+            Some(ProviderProtocol::Gemini),
+            r#"{"models":[{"id":"gemini-4-hydrogen","levels":["high"]}]}"#,
+        )
+        .await
+        .unwrap();
+        crate::commands::model_provider::update_model_provider_core(
+            &db,
+            crate::commands::model_provider::ModelProviderUpdateInput {
+                id: gw.id,
+                endpoints: Some(vec![ProviderEndpoint {
+                    protocol: ProviderProtocol::OpenaiChat,
+                    base_url: "https://gw3/gemini".into(),
+                }]),
+                ..Default::default()
+            },
+            &EventEmitter::Noop,
+        )
+        .await
+        .expect("antigravity still talks the provider");
+        let setting = stored().await;
+        assert_eq!(
+            setting.model_provider_protocol.as_deref(),
+            Some("openai_chat")
+        );
+        assert_eq!(
+            setting.model_provider_model.as_deref(),
+            Some(r#"{"models":[{"id":"gemini-4-hydrogen","levels":["high"]}]}"#)
+        );
+        let launch = launch_of(setting).await;
+        assert_eq!(
+            launch
+                .get("AGY_LLM_GATEWAY_WIRE_PROTOCOL")
+                .map(String::as_str),
+            Some("openai")
+        );
+        assert_eq!(
+            launch.get("AGY_LLM_GATEWAY_MODELS").map(String::as_str),
+            Some("gemini-4-hydrogen-high")
+        );
+
+        // Leaving it no format it talks is still refused.
+        let err = crate::commands::model_provider::update_model_provider_core(
+            &db,
+            crate::commands::model_provider::ModelProviderUpdateInput {
+                id: gw.id,
+                endpoints: Some(vec![ProviderEndpoint {
+                    protocol: ProviderProtocol::OpenaiResponses,
+                    base_url: "https://gw3/responses".into(),
+                }]),
+                ..Default::default()
+            },
+            &EventEmitter::Noop,
+        )
+        .await
+        .expect_err("no format antigravity talks is left");
+        assert_eq!(err.message, "PROVIDER_ENDPOINT_IN_USE:Google Antigravity");
+    }
+
+    /// A binding talks a format both sides have: the agent talks it and the
+    /// provider serves it. The agent's own model value is stored on the
+    /// binding and reaches its env; the provider's URL and key reach the
+    /// launch env for that format.
+    #[tokio::test]
+    async fn a_binding_talks_a_format_the_agent_and_the_provider_share() {
+        use crate::models::model_provider::{ProviderEndpoint, ProviderProtocol};
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let gw = crate::db::service::model_provider_service::create(
+            &db.conn,
+            crate::db::service::model_provider_service::ProviderFields {
+                name: "GW".into(),
+                api_key: "sk-gw".into(),
+                endpoints: vec![
+                    ProviderEndpoint {
+                        protocol: ProviderProtocol::OpenaiChat,
+                        base_url: "https://gw/v1".into(),
+                    },
+                    ProviderEndpoint {
+                        protocol: ProviderProtocol::AnthropicMessages,
+                        base_url: "https://gw/anthropic".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let bind = |agent: AgentType, protocol: Option<ProviderProtocol>| {
+            let db = &db;
+            async move {
+                acp_update_agent_env_core(
+                    agent,
+                    true,
+                    BTreeMap::new(),
+                    Some(ProviderBindingRequest {
+                        provider_id: gw.id,
+                        protocol,
+                        model: Some(" deepseek-v4 ".to_string()),
+                    }),
+                    db,
+                    &EventEmitter::Noop,
+                )
+                .await
+            }
+        };
+
+        // Gemini talks only Gemini, which this provider does not serve.
+        let err = bind(AgentType::Gemini, None).await.expect_err("no shared format");
+        assert!(err.to_string().contains("serves no API format"), "{err}");
+        let err = bind(AgentType::DeepSeek, Some(ProviderProtocol::OpenaiChat))
+            .await
+            .expect_err("deepseek does not talk chat");
+        assert!(err.to_string().contains("cannot talk"), "{err}");
+
+        // DeepSeek talks Anthropic Messages, picked when none is named.
+        bind(AgentType::DeepSeek, None).await.unwrap();
+        let setting = agent_setting_service::get_by_agent_type(&db.conn, AgentType::DeepSeek)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(setting.model_provider_id, Some(gw.id));
+        assert_eq!(
+            setting.model_provider_protocol.as_deref(),
+            Some("anthropic_messages")
+        );
+        assert_eq!(setting.model_provider_model.as_deref(), Some("deepseek-v4"));
+        let env: BTreeMap<String, String> =
+            serde_json::from_str(setting.env_json.as_deref().unwrap()).unwrap();
+        assert_eq!(env.get("DEEPSEEK_ACP_MODEL").map(String::as_str), Some("deepseek-v4"));
+
+        let mut launch = BTreeMap::new();
+        apply_model_provider_env(AgentType::DeepSeek, Some(&setting), &mut launch, &db.conn).await;
+        assert_eq!(
+            launch.get("DEEPSEEK_BASE_URL").map(String::as_str),
+            Some("https://gw/anthropic")
+        );
+        assert_eq!(launch.get("DEEPSEEK_API_KEY").map(String::as_str), Some("sk-gw"));
+
+        // The endpoint a binding talks cannot be removed from the provider.
+        let err = crate::commands::model_provider::update_model_provider_core(
+            &db,
+            crate::commands::model_provider::ModelProviderUpdateInput {
+                id: gw.id,
+                endpoints: Some(vec![ProviderEndpoint {
+                    protocol: ProviderProtocol::OpenaiChat,
+                    base_url: "https://gw/v1".into(),
+                }]),
+                ..Default::default()
+            },
+            &EventEmitter::Noop,
+        )
+        .await
+        .expect_err("the bound endpoint stays");
+        assert!(
+            err.message.starts_with("PROVIDER_ENDPOINT_IN_USE:"),
+            "{}",
+            err.message
+        );
+
+        // Moving the endpoint reaches the binding's saved env too.
+        crate::commands::model_provider::update_model_provider_core(
+            &db,
+            crate::commands::model_provider::ModelProviderUpdateInput {
+                id: gw.id,
+                endpoints: Some(vec![ProviderEndpoint {
+                    protocol: ProviderProtocol::AnthropicMessages,
+                    base_url: "https://gw2/anthropic".into(),
+                }]),
+                ..Default::default()
+            },
+            &EventEmitter::Noop,
+        )
+        .await
+        .unwrap();
+        let setting = agent_setting_service::get_by_agent_type(&db.conn, AgentType::DeepSeek)
+            .await
+            .unwrap()
+            .unwrap();
+        let env: BTreeMap<String, String> =
+            serde_json::from_str(setting.env_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            env.get("DEEPSEEK_BASE_URL").map(String::as_str),
+            Some("https://gw2/anthropic")
+        );
+        assert_eq!(env.get("DEEPSEEK_ACP_MODEL").map(String::as_str), Some("deepseek-v4"));
+
+        // An edit to another format leaves an agent bound through this one
+        // alone: its saved env is not rewritten.
+        agent_setting_service::update(
+            &db.conn,
+            AgentType::DeepSeek,
+            agent_setting_service::AgentSettingsUpdate {
+                enabled: true,
+                env_json: Some(r#"{"DEEPSEEK_BASE_URL":"untouched"}"#.to_string()),
+                binding: agent_setting_service::ProviderBindingColumns::of(&setting),
+            },
+        )
+        .await
+        .unwrap();
+        crate::commands::model_provider::update_model_provider_core(
+            &db,
+            crate::commands::model_provider::ModelProviderUpdateInput {
+                id: gw.id,
+                endpoints: Some(vec![
+                    ProviderEndpoint {
+                        protocol: ProviderProtocol::AnthropicMessages,
+                        base_url: "https://gw2/anthropic".into(),
+                    },
+                    ProviderEndpoint {
+                        protocol: ProviderProtocol::OpenaiChat,
+                        base_url: "https://gw2/v1".into(),
+                    },
+                ]),
+                ..Default::default()
+            },
+            &EventEmitter::Noop,
+        )
+        .await
+        .unwrap();
+        let setting = agent_setting_service::get_by_agent_type(&db.conn, AgentType::DeepSeek)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            setting.env_json.as_deref(),
+            Some(r#"{"DEEPSEEK_BASE_URL":"untouched"}"#)
+        );
+    }
+
     #[test]
     fn an_explicit_cline_provider_env_row_still_wins() {
         let now = chrono::Utc::now();
@@ -24655,6 +26834,8 @@ model = "gpt"
             installed_version: None,
             env_json: Some(serde_json::json!({ "CLINE_PROVIDER": "cline-pass" }).to_string()),
             model_provider_id: None,
+            model_provider_protocol: None,
+            model_provider_model: None,
             created_at: now,
             updated_at: now,
         };
@@ -25095,7 +27276,7 @@ model = "gpt"
             agent_setting_service::AgentSettingsUpdate {
                 enabled: true,
                 env_json: Some(env_json.clone()),
-                model_provider_id: None,
+                binding: Default::default(),
             },
         )
         .await
@@ -25123,15 +27304,19 @@ model = "gpt"
             runtime.get("AGY_AUTH_METHOD")
         );
 
-        // Provider binding must precede auth inference, even without dotenv.
+        // A bound provider uses the native model gateway even without dotenv.
         std::fs::remove_file(root.join(".env")).unwrap();
         let provider = model_provider_service::create(
             &db.conn,
-            "TokenKey".into(),
-            "https://bound.example".into(),
-            "sk-bound".into(),
-            "antigravity".into(),
-            None,
+            model_provider_service::ProviderFields {
+                name: "TokenKey".into(),
+                api_key: "sk-bound".into(),
+                endpoints: vec![crate::models::model_provider::ProviderEndpoint {
+                    protocol: crate::models::model_provider::ProviderProtocol::Gemini,
+                    base_url: "https://bound.example".into(),
+                }],
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -25141,7 +27326,10 @@ model = "gpt"
             agent_setting_service::AgentSettingsUpdate {
                 enabled: true,
                 env_json: Some(env_json),
-                model_provider_id: Some(provider.id),
+                binding: agent_setting_service::ProviderBindingColumns {
+                    provider_id: Some(provider.id),
+                    ..Default::default()
+                },
             },
         )
         .await
@@ -25150,21 +27338,18 @@ model = "gpt"
             .await
             .unwrap();
         assert_eq!(
-            runtime.get("GEMINI_API_KEY").map(String::as_str),
+            runtime.get("AGY_LLM_GATEWAY_API_KEY").map(String::as_str),
             Some("sk-bound")
         );
         assert_eq!(
-            runtime.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
+            runtime.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
             Some("https://bound.example")
         );
-        assert_eq!(
-            runtime.get("AGY_AUTH_METHOD").map(String::as_str),
-            Some("gemini-api-key")
-        );
+        assert_ne!(runtime.get("GEMINI_API_KEY").map(String::as_str), Some("sk-bound"));
         let panel = antigravity_runtime_env(&db).await.unwrap();
         for key in [
-            "GEMINI_API_KEY",
-            "GOOGLE_GEMINI_BASE_URL",
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AGY_LLM_GATEWAY_URL",
             "AGY_AUTH_METHOD",
         ] {
             assert_eq!(panel.get(key), runtime.get(key));

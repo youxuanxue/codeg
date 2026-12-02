@@ -1,12 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest"
 
 vi.mock("@/lib/api", () => ({
-  acpSyncAntigravitySettings: vi.fn(),
   acpAntigravitySignOut: vi.fn(),
-  acpScanLeakedTemp: vi.fn(),
-  acpReclaimLeakedTemp: vi.fn(),
+  acpSyncAntigravitySettings: vi.fn(),
 }))
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
@@ -14,22 +13,19 @@ vi.mock("sonner", () => ({
 
 import { toast } from "sonner"
 
-import {
-  acpAntigravitySignOut,
-  acpReclaimLeakedTemp,
-  acpScanLeakedTemp,
-  acpSyncAntigravitySettings,
-} from "@/lib/api"
+import { acpAntigravitySignOut, acpSyncAntigravitySettings } from "@/lib/api"
 import {
   ANTIGRAVITY_ENV_KEYS,
+  ANTIGRAVITY_GATEWAY_ENV_KEYS,
   AntigravityConfigPanel,
   antigravityIncompleteReason,
+  antigravityPermissionModeFromEnv,
   buildAntigravityEnv,
   inferAntigravityMethod,
   type AntigravityAuthMethod,
   type AntigravityFormValues,
 } from "./antigravity-config-panel"
-import type { AcpAgentInfo } from "@/lib/types"
+import type { AcpAgentInfo, ModelProviderInfo } from "@/lib/types"
 import enMessages from "@/i18n/messages/en.json"
 
 function values(
@@ -38,8 +34,11 @@ function values(
 ): AntigravityFormValues {
   return {
     method,
-    geminiApiKey: "",
+    permissionMode: "default",
+    sandbox: false,
+    disableTelemetry: false,
     baseUrl: "",
+    geminiApiKey: "",
     googleApiKey: "",
     gcpProject: "",
     gcpLocation: "",
@@ -50,7 +49,7 @@ function values(
 describe("inferAntigravityMethod", () => {
   it("defaults to the browser login and rejects anything unrecognized", () => {
     // The default matters: it is the one path that needs no credential, so a
-    // row with nothing recorded still produces a workable settings.json.
+    // row with nothing recorded still launches with a workable method.
     expect(inferAntigravityMethod({})).toBe("oauth-personal")
     expect(inferAntigravityMethod({ AGY_AUTH_METHOD: "vertex-ai" })).toBe(
       "oauth-personal"
@@ -64,15 +63,42 @@ describe("inferAntigravityMethod", () => {
   })
 })
 
+describe("antigravityPermissionModeFromEnv", () => {
+  // 与后端 `antigravity_skip_permissions_enabled` 保持一致：
+  // 仅显式 "1"/"true" 启用 Turbo 模式，其余保持默认。
+  it("reads the launch knob the way the backend does", () => {
+    expect(antigravityPermissionModeFromEnv({})).toBe("default")
+    expect(
+      antigravityPermissionModeFromEnv({
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+      })
+    ).toBe("default")
+    expect(
+      antigravityPermissionModeFromEnv({
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: "turbo",
+      })
+    ).toBe("default")
+    expect(
+      antigravityPermissionModeFromEnv({
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: "1",
+      })
+    ).toBe("turbo")
+    expect(
+      antigravityPermissionModeFromEnv({
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: " TRUE ",
+      })
+    ).toBe("turbo")
+  })
+})
+
 describe("buildAntigravityEnv", () => {
   it("keeps only the credential the chosen method uses and preserves the rest", () => {
     // Switching away from API-key auth must DELETE the key. Leaving it would
-    // authenticate as something the user did not pick and would contradict the
-    // native authentication selection.
+    // authenticate as something the user did not pick.
     const stale = {
       KEEP: "y",
-      GOOGLE_GEMINI_BASE_URL: "https://stale.example",
       GEMINI_API_KEY: "old",
+      GOOGLE_GEMINI_BASE_URL: "https://old.example",
       GOOGLE_API_KEY: "older",
       GOOGLE_CLOUD_PROJECT: "p",
       GOOGLE_CLOUD_LOCATION: "global",
@@ -80,23 +106,32 @@ describe("buildAntigravityEnv", () => {
     expect(buildAntigravityEnv(stale, values("oauth-personal"))).toEqual({
       KEEP: "y",
       AGY_AUTH_METHOD: "oauth-personal",
+      AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+      AGY_SANDBOX: "0",
+      AGY_DISABLE_TELEMETRY: "0",
     })
 
     expect(
       buildAntigravityEnv(
         stale,
-        values("gemini-api-key", { geminiApiKey: "  AIza-new  " })
+        values("gemini-api-key", {
+          geminiApiKey: "  AIza-new  ",
+          permissionMode: "turbo",
+        })
       )
     ).toEqual({
       KEEP: "y",
       AGY_AUTH_METHOD: "gemini-api-key",
+      AGY_DANGEROUSLY_SKIP_PERMISSIONS: "1",
+      AGY_SANDBOX: "0",
+      AGY_DISABLE_TELEMETRY: "0",
       GEMINI_API_KEY: "AIza-new",
     })
   })
 
   it("gives Gemini Enterprise its project and location", () => {
-    // oauth-business reads gcp.project/location from settings.json only, and
-    // the launch path copies them out of these very env values.
+    // oauth-business reads its project and location from these env values,
+    // which the launch passes through for this method.
     expect(
       buildAntigravityEnv(
         {},
@@ -104,13 +139,18 @@ describe("buildAntigravityEnv", () => {
       )
     ).toEqual({
       AGY_AUTH_METHOD: "oauth-business",
+      AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+      AGY_SANDBOX: "0",
+      AGY_DISABLE_TELEMETRY: "0",
       GOOGLE_CLOUD_PROJECT: "acme",
       GOOGLE_CLOUD_LOCATION: "eu",
     })
   })
 
   it("lets an Agent Platform API key suppress the project and location", () => {
-    // The panel gives API-key and ADC configuration distinct ownership.
+    // Matches the server: when GOOGLE_API_KEY is set its `_vertex_config`
+    // suppresses both, so storing all three would keep two values that can
+    // never take effect.
     expect(
       buildAntigravityEnv(
         {},
@@ -122,6 +162,9 @@ describe("buildAntigravityEnv", () => {
       )
     ).toEqual({
       AGY_AUTH_METHOD: "agent-platform",
+      AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+      AGY_SANDBOX: "0",
+      AGY_DISABLE_TELEMETRY: "0",
       GOOGLE_API_KEY: "AIza-vertex",
     })
 
@@ -132,9 +175,74 @@ describe("buildAntigravityEnv", () => {
       )
     ).toEqual({
       AGY_AUTH_METHOD: "agent-platform",
+      AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+      AGY_SANDBOX: "0",
+      AGY_DISABLE_TELEMETRY: "0",
       GOOGLE_CLOUD_PROJECT: "p",
       GOOGLE_CLOUD_LOCATION: "us",
     })
+  })
+
+  it("writes the sandbox and telemetry switches as explicit 1/0", () => {
+    expect(
+      buildAntigravityEnv(
+        { AGY_SANDBOX: "1", AGY_DISABLE_TELEMETRY: "1" },
+        values("oauth-personal", { sandbox: true })
+      )
+    ).toEqual({
+      AGY_AUTH_METHOD: "oauth-personal",
+      AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+      AGY_SANDBOX: "1",
+      AGY_DISABLE_TELEMETRY: "0",
+    })
+  })
+
+  it("writes a bound provider's gateway, and deletes it without one", () => {
+    const stale = {
+      AGY_LLM_GATEWAY_URL: "https://old/gemini",
+      AGY_LLM_GATEWAY_API_KEY: "sk-old",
+    }
+    expect(
+      buildAntigravityEnv(stale, values("oauth-personal"), {
+        url: " https://gw/gemini ",
+        apiKey: "sk-gw",
+      })
+    ).toMatchObject({
+      AGY_LLM_GATEWAY_URL: "https://gw/gemini",
+      AGY_LLM_GATEWAY_API_KEY: "sk-gw",
+    })
+    // The URL alone puts a launch on the gateway, so unbinding must drop it.
+    const unbound = buildAntigravityEnv(
+      stale,
+      values("oauth-personal"),
+      "clear"
+    )
+    expect(unbound).not.toHaveProperty("AGY_LLM_GATEWAY_URL")
+    expect(unbound).not.toHaveProperty("AGY_LLM_GATEWAY_API_KEY")
+    // A bound save leaves the Google settings exactly as stored — a legacy
+    // row's key included, with no inferred method written next to it.
+    expect(
+      buildAntigravityEnv(
+        {
+          GEMINI_API_KEY: "AIza-legacy",
+          GOOGLE_GEMINI_BASE_URL: "https://tokenkey.example",
+        },
+        values("oauth-personal"),
+        { url: "https://gw/gemini", apiKey: "sk-gw" }
+      )
+    ).toEqual({
+      GEMINI_API_KEY: "AIza-legacy",
+      GOOGLE_GEMINI_BASE_URL: "https://tokenkey.example",
+      AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+      AGY_SANDBOX: "0",
+      AGY_DISABLE_TELEMETRY: "0",
+      AGY_LLM_GATEWAY_URL: "https://gw/gemini",
+      AGY_LLM_GATEWAY_API_KEY: "sk-gw",
+    })
+    // With nothing bound, a gateway typed into the raw editor is the user's.
+    expect(buildAntigravityEnv(stale, values("oauth-personal"))).toMatchObject(
+      stale
+    )
   })
 
   it("writes every key the settings page has to fold into the raw draft", () => {
@@ -143,17 +251,21 @@ describe("buildAntigravityEnv", () => {
     // time the enable switch persists the draft wholesale.
     const written = buildAntigravityEnv(
       {},
-      values("agent-platform", { gcpProject: "p", gcpLocation: "us" })
+      values("agent-platform", { gcpProject: "p", gcpLocation: "us" }),
+      { url: "https://gw/gemini", apiKey: "sk" }
     )
     for (const key of Object.keys(written)) {
-      expect(ANTIGRAVITY_ENV_KEYS).toContain(key)
+      expect([
+        ...ANTIGRAVITY_ENV_KEYS,
+        ...ANTIGRAVITY_GATEWAY_ENV_KEYS,
+      ]).toContain(key)
     }
   })
 })
 
 describe("antigravityIncompleteReason", () => {
   it("mirrors the server's own auth_required rules", () => {
-    // Browser login needs nothing — the server opens a browser at session/new.
+    // Personal sign-in is managed by the host CLI, not this form.
     expect(antigravityIncompleteReason(values("oauth-personal"))).toBeNull()
 
     expect(antigravityIncompleteReason(values("gemini-api-key"))).toBe(
@@ -203,6 +315,9 @@ describe("AntigravityConfigPanel", () => {
 
   type PanelOverrides = {
     env?: Record<string, string>
+    modelProviderId?: number | null
+    modelProviderModel?: string | null
+    providers?: ModelProviderInfo[]
     onSaveEnv?: Mock
     onSaved?: Mock
   }
@@ -214,7 +329,26 @@ describe("AntigravityConfigPanel", () => {
       env: overrides?.env ?? {},
       config_json: null,
       config_file_path: "/home/u/.gemini/antigravity-cli/settings.json",
+      model_provider_id: overrides?.modelProviderId ?? null,
+      model_provider_model: overrides?.modelProviderModel ?? null,
     } as unknown as AcpAgentInfo
+  }
+
+  function providerOf(
+    id: number,
+    name: string,
+    modelIds: string[] = []
+  ): ModelProviderInfo {
+    return {
+      id,
+      name,
+      api_key: `sk-${id}`,
+      endpoints: [
+        { protocol: "gemini", baseUrl: `https://gw${id}.example/gemini` },
+        { protocol: "openai_chat", baseUrl: `https://gw${id}.example/v1` },
+      ],
+      models: modelIds.map((modelId) => ({ id: modelId })),
+    } as unknown as ModelProviderInfo
   }
 
   function renderPanel(overrides?: PanelOverrides) {
@@ -225,6 +359,7 @@ describe("AntigravityConfigPanel", () => {
         <AntigravityConfigPanel
           agent={agent}
           saving={false}
+          providers={overrides?.providers ?? []}
           onSaveEnv={onSaveEnv}
           onSaved={onSaved}
         />
@@ -267,11 +402,15 @@ describe("AntigravityConfigPanel", () => {
     await waitFor(() =>
       expect(panel.onSaveEnv).toHaveBeenCalledWith(
         {
+          AGY_SANDBOX: "0",
+          AGY_DISABLE_TELEMETRY: "0",
+          AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
           AGY_AUTH_METHOD: "gemini-api-key",
           GEMINI_API_KEY: "tokenkey-test-key",
           GOOGLE_GEMINI_BASE_URL: "https://api.tokenkey.dev",
         },
-        true
+        true,
+        null
       )
     )
     await waitFor(() => expect(panel.onSaved).toHaveBeenCalled())
@@ -318,6 +457,24 @@ describe("AntigravityConfigPanel", () => {
     expect(endpoint).toHaveValue("https://still-typing.example")
   })
 
+  it("copies only the host terminal command without a callback input", async () => {
+    const user = userEvent.setup()
+    renderPanel()
+    expect(screen.getByText("agy acp --login")).toBeInTheDocument()
+    await user.click(
+      screen.getByRole("button", {
+        name: enMessages.Folder.chat.messageList.errorActionCopyCommand,
+      })
+    )
+    expect(await navigator.clipboard.readText()).toBe("agy acp --login")
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText(m.methodLabel))
+    fireEvent.click(
+      screen.getByRole("option", { name: m.methods["oauth-business"] })
+    )
+    expect(screen.queryByText("agy acp --login")).not.toBeInTheDocument()
+    expect(screen.getByLabelText(m.gcpProjectLabel)).toBeInTheDocument()
+  })
   it("does not claim success when the settings file was left alone", async () => {
     vi.mocked(acpSyncAntigravitySettings).mockResolvedValue({
       path: "/home/u/.gemini/antigravity-cli/settings.json",
@@ -370,7 +527,7 @@ describe("AntigravityConfigPanel", () => {
 
   it("shows the browser-login hint and the settings.json path by default", () => {
     renderPanel()
-    // OAuth directs users to native agy login on the same host.
+    // Personal sign-in is completed outside the workbench.
     expect(
       screen.getByText(m.methodHints["oauth-personal"])
     ).toBeInTheDocument()
@@ -410,11 +567,77 @@ describe("AntigravityConfigPanel", () => {
       {
         KEEP: "y",
         AGY_AUTH_METHOD: "gemini-api-key",
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+        AGY_SANDBOX: "0",
+        AGY_DISABLE_TELEMETRY: "0",
         GEMINI_API_KEY: "AIza-new",
       },
-      true
+      true,
+      null
     )
     await waitFor(() => expect(onSaved).toHaveBeenCalled())
+  })
+
+  it("shows the turbo permission hint and persists AGY_DANGEROUSLY_SKIP_PERMISSIONS", async () => {
+    const onSaveEnv = vi.fn().mockResolvedValue(0)
+    const { rerender } = renderPanel({
+      env: {
+        AGY_AUTH_METHOD: "oauth-personal",
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: "1",
+      },
+      onSaveEnv,
+    })
+
+    expect(screen.getByText(m.permissionModeTurboHint)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: m.save }))
+
+    await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+    expect(onSaveEnv).toHaveBeenCalledWith(
+      {
+        AGY_AUTH_METHOD: "oauth-personal",
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: "1",
+        AGY_SANDBOX: "0",
+        AGY_DISABLE_TELEMETRY: "0",
+      },
+      true,
+      null
+    )
+
+    // 未处于编辑态时，持久化行变化会同步刷新权限模式显示
+    rerender({
+      env: {
+        AGY_AUTH_METHOD: "oauth-personal",
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+      },
+      onSaveEnv,
+    })
+    expect(screen.getByText(m.permissionModeDefaultHint)).toBeInTheDocument()
+  })
+
+  it("persists the sandbox and telemetry switches", async () => {
+    const onSaveEnv = vi.fn().mockResolvedValue(0)
+    renderPanel({
+      env: { AGY_AUTH_METHOD: "oauth-personal", AGY_SANDBOX: "1" },
+      onSaveEnv,
+    })
+
+    const sandbox = screen.getByRole("switch", { name: m.sandboxLabel })
+    expect(sandbox).toHaveAttribute("data-state", "checked")
+    fireEvent.click(sandbox)
+    fireEvent.click(screen.getByRole("switch", { name: m.telemetryTitle }))
+    fireEvent.click(screen.getByRole("button", { name: m.save }))
+
+    await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+    expect(onSaveEnv).toHaveBeenCalledWith(
+      {
+        AGY_AUTH_METHOD: "oauth-personal",
+        AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+        AGY_SANDBOX: "0",
+        AGY_DISABLE_TELEMETRY: "1",
+      },
+      true,
+      null
+    )
   })
 
   it("keeps an in-progress edit when the persisted row changes underneath", () => {
@@ -451,6 +674,359 @@ describe("AntigravityConfigPanel", () => {
     ).toBe("acme-2")
   })
 
+  describe("model provider", () => {
+    const providers = [
+      providerOf(1, "Gateway One"),
+      providerOf(2, "Gateway Two"),
+    ]
+
+    it("is offered only once there is a provider to pick", () => {
+      renderPanel()
+      expect(screen.queryByLabelText(m.sourceLabel)).not.toBeInTheDocument()
+      renderPanel({ providers })
+      expect(screen.getByLabelText(m.sourceLabel)).toBeInTheDocument()
+    })
+
+    it("binds the provider's OpenAI Chat endpoint and keeps the Google settings", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      renderPanel({
+        env: {
+          AGY_AUTH_METHOD: "gemini-api-key",
+          GEMINI_API_KEY: "AIza-kept",
+          AGY_ACP_DEFAULT_MODEL: " gemini-3.8-flash ",
+        },
+        modelProviderId: 2,
+        providers,
+        onSaveEnv,
+      })
+      // Bound: the Google method and its credential are out of the way.
+      expect(screen.getByText("https://gw2.example/v1")).toBeInTheDocument()
+      expect(screen.getByText(m.providerHint)).toBeInTheDocument()
+      expect(screen.queryByText(m.geminiFormatHint)).not.toBeInTheDocument()
+      expect(screen.queryByLabelText(m.methodLabel)).not.toBeInTheDocument()
+      expect(screen.queryByText(m.missingGeminiApiKey)).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      expect(onSaveEnv).toHaveBeenCalledWith(
+        {
+          AGY_AUTH_METHOD: "gemini-api-key",
+          GEMINI_API_KEY: "AIza-kept",
+          AGY_ACP_DEFAULT_MODEL: " gemini-3.8-flash ",
+          AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+          AGY_SANDBOX: "0",
+          AGY_DISABLE_TELEMETRY: "0",
+          AGY_LLM_GATEWAY_URL: "https://gw2.example/v1",
+          AGY_LLM_GATEWAY_API_KEY: "sk-2",
+        },
+        true,
+        {
+          modelProviderId: 2,
+          modelProviderProtocol: "openai_chat",
+          modelProviderModel: '{"default":"gemini-3.8-flash"}',
+        }
+      )
+    })
+
+    it("binds the Gemini endpoint when it is picked, with a warning", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      renderPanel({ modelProviderId: 1, providers, onSaveEnv })
+      const user = userEvent.setup()
+      await user.click(
+        screen.getByLabelText(enMessages.ModelProviderSettings.protocol)
+      )
+      await user.click(
+        await screen.findByRole("option", {
+          name: enMessages.ModelProviderSettings.protocols.gemini,
+        })
+      )
+      expect(screen.getByText("https://gw1.example/gemini")).toBeInTheDocument()
+      expect(screen.getByText(m.geminiFormatHint)).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      const [env, , binding] = onSaveEnv.mock.calls[0]
+      expect(env.AGY_LLM_GATEWAY_URL).toBe("https://gw1.example/gemini")
+      expect(binding).toMatchObject({
+        modelProviderId: 1,
+        modelProviderProtocol: "gemini",
+      })
+    })
+
+    it("declares reasoning levels per model, filling in the ones it knows", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      renderPanel({
+        modelProviderId: 3,
+        providers: [
+          providerOf(3, "Gateway Three", [
+            "gemini-4-hydrogen",
+            "gemini-3.1-pro-preview",
+          ]),
+        ],
+        onSaveEnv,
+      })
+      expect(screen.getByText(m.levels.title)).toBeInTheDocument()
+      // Antigravity's own catalog gives hydrogen four levels; the other model
+      // starts with none.
+      const pressed = screen
+        .getAllByRole("button", { pressed: true })
+        .map((b) => b.textContent)
+      expect(pressed).toEqual(["Low", "Medium", "High", "Extra"])
+      expect(
+        screen.queryByText(m.levels.unverified.split("{id}")[0], {
+          exact: false,
+        })
+      ).not.toBeInTheDocument()
+
+      // A level on a model agy is not known to split warns.
+      const maxButtons = screen.getAllByRole("button", { name: "Max" })
+      fireEvent.click(maxButtons[1])
+      expect(
+        screen.getByText(
+          m.levels.unverified.split("{id}").join("gemini-3.1-pro-preview")
+        )
+      ).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      expect(JSON.parse(onSaveEnv.mock.calls[0][2].modelProviderModel)).toEqual(
+        {
+          models: [
+            {
+              id: "gemini-4-hydrogen",
+              levels: ["low", "medium", "high", "xhigh"],
+              defaultLevel: "high",
+            },
+            {
+              id: "gemini-3.1-pro-preview",
+              levels: ["max"],
+              defaultLevel: "max",
+            },
+          ],
+        }
+      )
+    })
+
+    it("keeps an emptied list rather than filling it again", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      renderPanel({
+        modelProviderId: 3,
+        modelProviderModel:
+          '{"models":[{"id":"gemini-4-hydrogen","levels":["high"],"defaultLevel":"high"}]}',
+        providers: [providerOf(3, "Gateway Three", ["gemini-4-hydrogen"])],
+        onSaveEnv,
+      })
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: enMessages.ProviderModels.list.remove.replace(
+            "{id}",
+            "gemini-4-hydrogen"
+          ),
+        })
+      )
+      expect(screen.getByText(m.levels.empty)).toBeInTheDocument()
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      expect(onSaveEnv.mock.calls[0][2].modelProviderModel).toBe(
+        '{"models":[]}'
+      )
+    })
+
+    it("takes the rows from the provider picked, not the one before", async () => {
+      renderPanel({
+        modelProviderId: 3,
+        providers: [
+          providerOf(3, "Gateway Three", ["gemini-4-hydrogen"]),
+          providerOf(4, "Gateway Four", ["gemini-3.8-flash"]),
+        ],
+      })
+      expect(screen.getByText("gemini-4-hydrogen")).toBeInTheDocument()
+      const user = userEvent.setup()
+      await user.click(
+        screen.getByLabelText(enMessages.AcpAgentSettings.selectModelProvider)
+      )
+      await user.click(
+        await screen.findByRole("option", { name: "Gateway Four" })
+      )
+      expect(screen.getByText("gemini-3.8-flash")).toBeInTheDocument()
+      expect(screen.queryByText("gemini-4-hydrogen")).not.toBeInTheDocument()
+    })
+
+    it("does not carry the bound provider's rows to the one it falls back to", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      // Bound to provider 7, which (after an import, say) no longer serves a
+      // format Antigravity talks, so the panel shows provider 3 instead.
+      renderPanel({
+        env: { AGY_ACP_DEFAULT_MODEL: "only-on-seven" },
+        modelProviderId: 7,
+        modelProviderModel:
+          '{"default":"only-on-seven","models":[{"id":"only-on-seven","levels":["high"],"defaultLevel":"high"}]}',
+        providers: [providerOf(3, "Gateway Three", ["gemini-3.8-flash"])],
+        onSaveEnv,
+      })
+      expect(screen.queryByText("only-on-seven")).not.toBeInTheDocument()
+      expect(screen.getByText("gemini-3.8-flash")).toBeInTheDocument()
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      // Nor its default model, which would lead the new provider's list.
+      expect(onSaveEnv.mock.calls[0][0]).not.toHaveProperty(
+        "AGY_ACP_DEFAULT_MODEL"
+      )
+      expect(JSON.parse(onSaveEnv.mock.calls[0][2].modelProviderModel)).toEqual(
+        {
+          models: [
+            {
+              id: "gemini-3.8-flash",
+              levels: ["low", "medium", "high"],
+              defaultLevel: "high",
+            },
+          ],
+        }
+      )
+    })
+
+    it("keeps a default the new provider's list holds, even as a level variant", async () => {
+      // Provider 3's catalog fills gemini-3.8-flash with low/medium/high, so
+      // the list holds gemini-3.8-flash-low; and a provider whose rows have no
+      // level makes no list at all, so any default stands.
+      for (const [modelIds, defaultModel] of [
+        [["gemini-3.8-flash"], "gemini-3.8-flash-low"],
+        [["plain-model"], "only-on-seven"],
+      ] as const) {
+        const onSaveEnv = vi.fn().mockResolvedValue(0)
+        const view = renderPanel({
+          env: { AGY_ACP_DEFAULT_MODEL: defaultModel },
+          modelProviderId: 7,
+          providers: [providerOf(3, "Gateway Three", [...modelIds])],
+          onSaveEnv,
+        })
+        fireEvent.click(screen.getByRole("button", { name: m.save }))
+        await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+        expect(onSaveEnv.mock.calls[0][0].AGY_ACP_DEFAULT_MODEL).toBe(
+          defaultModel
+        )
+        view.unmount()
+      }
+    })
+
+    it("keeps a default model on the same provider even without a row", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      renderPanel({
+        env: { AGY_ACP_DEFAULT_MODEL: "gemini-3.8-flash" },
+        modelProviderId: 3,
+        modelProviderModel:
+          '{"models":[{"id":"gemini-4-hydrogen","levels":["high"],"defaultLevel":"high"}]}',
+        providers: [providerOf(3, "Gateway Three")],
+        onSaveEnv,
+      })
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      expect(onSaveEnv.mock.calls[0][0].AGY_ACP_DEFAULT_MODEL).toBe(
+        "gemini-3.8-flash"
+      )
+      expect(
+        JSON.parse(onSaveEnv.mock.calls[0][2].modelProviderModel).default
+      ).toBe("gemini-3.8-flash")
+    })
+
+    it("shows the stored rows once the provider list arrives", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      const agent = {
+        ...agentOf(),
+        model_provider_id: 3,
+        model_provider_model:
+          '{"models":[{"id":"kept","levels":["low"],"defaultLevel":"low"}]}',
+      } as AcpAgentInfo
+      const tree = (providers: ModelProviderInfo[]) => (
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <AntigravityConfigPanel
+            agent={agent}
+            saving={false}
+            providers={providers}
+            onSaveEnv={onSaveEnv}
+            onSaved={vi.fn()}
+          />
+        </NextIntlClientProvider>
+      )
+      const view = render(tree([]))
+      view.rerender(tree([providerOf(3, "Gateway Three", ["other"])]))
+      expect(screen.getByText("kept")).toBeInTheDocument()
+      expect(screen.queryByText("other")).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      expect(onSaveEnv.mock.calls[0][2].modelProviderModel).toBe(
+        '{"models":[{"id":"kept","levels":["low"],"defaultLevel":"low"}]}'
+      )
+    })
+
+    it("keeps the stored levels over the provider's models", () => {
+      renderPanel({
+        modelProviderId: 3,
+        modelProviderModel:
+          '{"models":[{"id":"only-this","levels":["low"],"defaultLevel":"low"}]}',
+        providers: [providerOf(3, "Gateway Three", ["gemini-4-hydrogen"])],
+      })
+      expect(screen.getByText("only-this")).toBeInTheDocument()
+      expect(screen.queryByText("gemini-4-hydrogen")).not.toBeInTheDocument()
+    })
+
+    it("unbinds and drops the gateway when Google is picked again", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      renderPanel({
+        env: {
+          AGY_AUTH_METHOD: "oauth-personal",
+          AGY_LLM_GATEWAY_URL: "https://gw1.example/gemini",
+          AGY_LLM_GATEWAY_API_KEY: "sk-1",
+        },
+        modelProviderId: 1,
+        providers,
+        onSaveEnv,
+      })
+      const user = userEvent.setup()
+      await user.click(screen.getByLabelText(m.sourceLabel))
+      await user.click(
+        await screen.findByRole("option", { name: m.sourceGoogle })
+      )
+      expect(screen.getByLabelText(m.methodLabel)).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      expect(onSaveEnv).toHaveBeenCalledWith(
+        {
+          AGY_AUTH_METHOD: "oauth-personal",
+          AGY_DANGEROUSLY_SKIP_PERMISSIONS: "0",
+          AGY_SANDBOX: "0",
+          AGY_DISABLE_TELEMETRY: "0",
+        },
+        true,
+        null
+      )
+    })
+
+    it("keeps a hand-set gateway when nothing is bound", async () => {
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      const env = {
+        AGY_AUTH_METHOD: "oauth-personal",
+        AGY_LLM_GATEWAY_URL: "https://manual.example/gemini",
+        AGY_LLM_GATEWAY_API_KEY: "sk-manual",
+      }
+      renderPanel({ env, onSaveEnv })
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(onSaveEnv).toHaveBeenCalledTimes(1))
+      expect(onSaveEnv.mock.calls[0][0]).toMatchObject(env)
+      expect(onSaveEnv.mock.calls[0][2]).toBeNull()
+    })
+
+    it("cannot save a provider binding with no provider to bind", () => {
+      // Bound to a provider that no longer serves Gemini: nothing to pick.
+      renderPanel({ modelProviderId: 9 })
+      expect(
+        screen.getByText(enMessages.AcpAgentSettings.noModelProviderAvailable)
+      ).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: m.save })).toBeDisabled()
+    })
+  })
+
   describe("sign-out", () => {
     const s = m.signOut
 
@@ -484,11 +1060,10 @@ describe("AntigravityConfigPanel", () => {
     })
 
     /**
-     * The agent's `logout` removes `auth.type` on its way out and the backend
-     * writes the saved method straight back. When that write is refused the
-     * file now names NO method, and every later session fails outright with
-     * "Authentication required" — so this is the one outcome the panel must not
-     * report as a plain success.
+     * A stored row missing its project or location gates the SIGN-IN, because
+     * consenting without one only fails at license resolution. Signing out
+     * needs none of it — and a half-configured row is exactly what a user
+     * trying to leave the wrong account is likely to have.
      */
     it("warns when the settings file could not be rewritten afterwards", async () => {
       vi.mocked(acpAntigravitySignOut).mockResolvedValue({
@@ -512,15 +1087,9 @@ describe("AntigravityConfigPanel", () => {
       ).toBeInTheDocument()
     })
 
-    /**
-     * A stored row missing its project or location gates the SIGN-IN, because
-     * consenting without one only fails at license resolution. Signing out
-     * needs none of it — and a half-configured row is exactly what a user
-     * trying to leave the wrong account is likely to have.
-     */
     it("stays available when the stored row cannot sign in", () => {
       renderPanel({ env: { AGY_AUTH_METHOD: "oauth-business" } })
-      expect(screen.getByText("agy acp --login")).toBeInTheDocument()
+      expect(screen.getByText(m.missingEnterpriseConfig)).toBeInTheDocument()
       expect(screen.getByRole("button", { name: s.action })).toBeEnabled()
     })
 
@@ -540,101 +1109,6 @@ describe("AntigravityConfigPanel", () => {
       await waitFor(() =>
         expect(screen.getByRole("button", { name: s.action })).toBeEnabled()
       )
-    })
-  })
-  /**
-   * The temp reclaim is a delete against the SYSTEM temp directory, which every
-   * PyInstaller application on the machine shares. The panel's own copy admits
-   * codeg cannot tell its own leftovers from someone else's — so consent has to
-   * be per path, and it cannot be the default.
-   */
-  describe("leaked temp reclaim", () => {
-    const r = enMessages.AcpAgentSettings.antigravity
-
-    const scan = {
-      root: "/tmp",
-      total_bytes: 3_000_000,
-      skipped: 1,
-      entries: [
-        {
-          path: "/tmp/_MEI111111",
-          bytes: 2_000_000,
-          age_hours: 30,
-          is_dir: true,
-        },
-        {
-          path: "/tmp/_MEI222222",
-          bytes: 1_000_000,
-          age_hours: 5,
-          is_dir: true,
-        },
-      ],
-    }
-
-    it("lists every path and pre-selects none of them", async () => {
-      vi.mocked(acpScanLeakedTemp).mockResolvedValue(scan)
-      renderPanel({ env: { AGY_AUTH_METHOD: "oauth-personal" } })
-
-      fireEvent.click(screen.getByRole("button", { name: r.tempReclaimScan }))
-
-      await screen.findByText("/tmp/_MEI111111")
-      expect(screen.getByText("/tmp/_MEI222222")).toBeInTheDocument()
-      for (const box of screen.getAllByRole("checkbox")) {
-        expect(box).toHaveAttribute("data-state", "unchecked")
-      }
-      // Nothing selected means nothing to delete, so the destructive action is
-      // not reachable at all.
-      expect(
-        screen.getByRole("button", { name: r.tempReclaimDelete })
-      ).toBeDisabled()
-    })
-
-    it("deletes only what was ticked, and only after a confirmation", async () => {
-      vi.mocked(acpScanLeakedTemp).mockResolvedValue(scan)
-      vi.mocked(acpReclaimLeakedTemp).mockResolvedValue({
-        removed: 1,
-        freed_bytes: 2_000_000,
-        failed: [],
-      })
-      renderPanel({ env: { AGY_AUTH_METHOD: "oauth-personal" } })
-      fireEvent.click(screen.getByRole("button", { name: r.tempReclaimScan }))
-      await screen.findByText("/tmp/_MEI111111")
-
-      // Tick the first entry only. Index 0 is the select-all header box.
-      fireEvent.click(screen.getAllByRole("checkbox")[1])
-      fireEvent.click(screen.getByRole("button", { name: r.tempReclaimDelete }))
-
-      // The click opens the dialog; it must not have deleted anything yet.
-      expect(acpReclaimLeakedTemp).not.toHaveBeenCalled()
-      fireEvent.click(
-        await screen.findByRole("button", { name: r.tempReclaimConfirmAction })
-      )
-
-      await waitFor(() => expect(acpReclaimLeakedTemp).toHaveBeenCalled())
-      expect(acpReclaimLeakedTemp).toHaveBeenCalledWith(["/tmp/_MEI111111"])
-    })
-
-    it("shows every path the backend refused, not just the first", async () => {
-      vi.mocked(acpScanLeakedTemp).mockResolvedValue(scan)
-      vi.mocked(acpReclaimLeakedTemp).mockResolvedValue({
-        removed: 0,
-        freed_bytes: 0,
-        failed: ["/tmp/_MEI111111: in use", "/tmp/_MEI222222: access denied"],
-      })
-      renderPanel({ env: { AGY_AUTH_METHOD: "oauth-personal" } })
-      fireEvent.click(screen.getByRole("button", { name: r.tempReclaimScan }))
-      await screen.findByText("/tmp/_MEI111111")
-
-      fireEvent.click(screen.getAllByRole("checkbox")[0])
-      fireEvent.click(screen.getByRole("button", { name: r.tempReclaimDelete }))
-      fireEvent.click(
-        await screen.findByRole("button", { name: r.tempReclaimConfirmAction })
-      )
-
-      await screen.findByText("/tmp/_MEI111111: in use")
-      expect(
-        screen.getByText("/tmp/_MEI222222: access denied")
-      ).toBeInTheDocument()
     })
   })
 })

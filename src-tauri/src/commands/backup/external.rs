@@ -454,6 +454,49 @@ fn recover_and_page_copy(copy_db: &Path, dest: &Path) -> Result<(), rusqlite::Er
     conn.backup(rusqlite::DatabaseName::Main, dest, None)
 }
 
+/// `external/antigravity/` meant the legacy server in fork archives and the
+/// native CLI upstream. Both stored the same SQLite filenames. The companion
+/// namespace, if present, identifies the writer; an absent or contradictory
+/// companion cannot safely select a live tree. New archives use explicit names.
+#[derive(Default)]
+pub(super) struct AntigravityLayout {
+    historical: bool,
+    native: bool,
+    acp: bool,
+}
+
+impl AntigravityLayout {
+    pub(super) fn observe(&mut self, path: &str) {
+        let Some((agent, file)) = path
+            .strip_prefix("external/")
+            .and_then(|p| p.split_once('/'))
+        else {
+            return;
+        };
+        if file
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return;
+        }
+        match agent {
+            "antigravity" => self.historical = true,
+            "antigravity-native" => self.native = true,
+            "antigravity-acp" => self.acp = true,
+            _ => (),
+        }
+    }
+
+    pub(super) fn historical_target(&self) -> Result<Option<&'static str>, AppCommandError> {
+        match (self.historical, self.native, self.acp) {
+            (false, _, _) => Ok(None),
+            (true, true, false) => Ok(Some("antigravity-acp")),
+            (true, false, true) => Ok(Some("antigravity-native")),
+            _ => Err(AppCommandError::invalid_input("Cannot determine which Antigravity store this backup used. Restore to a side folder instead of original locations.")),
+        }
+    }
+}
+
 /// Scan a (plaintext) backup ZIP for external entries whose live target already
 /// exists, so the UI can surface conflicts before any write.
 pub fn scan_external_conflicts(
@@ -469,6 +512,11 @@ fn scan_external_conflicts_with_sources(
     let f = File::open(zip_path).map_err(AppCommandError::io)?;
     let mut ar = ZipArchive::new(BufReader::new(f)).map_err(|_| unknown_format_error())?;
 
+    let mut layout = AntigravityLayout::default();
+    for path in ar.file_names() {
+        layout.observe(path);
+    }
+    let historical = layout.historical_target()?;
     let mut conflicts = Vec::new();
     for i in 0..ar.len() {
         let entry = ar.by_index(i).map_err(|_| unknown_format_error())?;
@@ -479,7 +527,7 @@ fn scan_external_conflicts_with_sources(
             continue;
         };
         let rel_str = to_slash(&rel);
-        let Some((agent, base, target)) = map_external_to_target(&rel_str, sources) else {
+        let Some((agent, base, target)) = map_historical_external(&rel_str, sources, historical) else {
             continue;
         };
         // An index is merged into its live copy rather than skipped or
@@ -555,6 +603,26 @@ fn restore_external_with_sources(
 ) -> Result<ExternalRestoreReport, AppCommandError> {
     let mut report = ExternalRestoreReport::default();
 
+    // Preflight before even an unrelated transcript can be overwritten.
+    let mut layout = AntigravityLayout::default();
+    for agent in ["antigravity", "antigravity-native", "antigravity-acp"] {
+        let root = staged_external.join(agent);
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&root).follow_links(false) {
+            if cancel.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            let entry = entry.map_err(|e| AppCommandError::io_error(e.to_string()))?;
+            if entry.file_type().is_file() {
+                let rel = entry.path().strip_prefix(staged_external).expect("walked staging");
+                layout.observe(&format!("external/{}", to_slash(rel)));
+                break;
+            }
+        }
+    }
+    let historical = layout.historical_target()?;
     for entry in walkdir::WalkDir::new(staged_external).follow_links(false) {
         if cancel.is_cancelled() {
             return Err(cancelled_error());
@@ -575,7 +643,7 @@ fn restore_external_with_sources(
         // constraints, so a crafted archive entry (e.g. `external/gemini/
         // oauth_creds.json`) is dropped here rather than written to a live
         // config path.
-        let Some((agent, base, target)) = map_external_to_target(&archive_path, sources) else {
+        let Some((agent, base, target)) = map_historical_external(&archive_path, sources, historical) else {
             continue;
         };
         let sqlite_store = sources.iter().any(|s| s.agent == agent && s.sqlite)
@@ -968,6 +1036,18 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn map_historical_external(
+    path: &str,
+    sources: &[ExternalSource],
+    historical: Option<&str>,
+) -> Option<(String, PathBuf, PathBuf)> {
+    if let Some(sub) = path.strip_prefix("external/antigravity/") {
+        map_external_to_target(&format!("external/{}/{sub}", historical?), sources)
+    } else {
+        map_external_to_target(path, sources)
+    }
+}
+
 /// Map an `external/<agent>/<rest>` archive path to `(agent, base, live_target)`,
 /// re-applying the SAME constraints used at backup time so a crafted archive
 /// can't smuggle a non-transcript path into a live config location:
@@ -1094,7 +1174,7 @@ mod tests {
         let sources = external_transcript_sources();
         let home = crate::parsers::antigravity::resolve_gemini_home();
         for (agent, subtree) in [
-            ("antigravity", "antigravity-acp"),
+            ("antigravity-acp", "antigravity-acp"),
             ("antigravity-native", "antigravity-cli"),
         ] {
             let registered = sources.iter().find(|s| s.agent == agent).unwrap();
@@ -1154,6 +1234,75 @@ mod tests {
                 std::fs::read_to_string(restored_root.join("same-id.meta")).unwrap(),
                 meta
             );
+        }
+    }
+
+    // Fixed archive paths from the two historical writers, not generated by
+    // today's packer. The same session id must land in two independent stores.
+    #[test]
+    fn antigravity_historical_zip_fixtures_require_unambiguous_origin() {
+        const OLD: &str = "external/antigravity/same.db";
+        const NATIVE: &str = "external/antigravity-native/same.db";
+        const ACP: &str = "external/antigravity-acp/same.db";
+        for (names, expected) in [
+            (&[OLD, NATIVE][..], Some((OLD, NATIVE))), // fork
+            (&[OLD, ACP][..], Some((ACP, OLD))),       // upstream
+            (&[OLD][..], None),
+            (&[OLD, ACP, NATIVE][..], None),
+            (&[ACP, NATIVE][..], Some((ACP, NATIVE))), // explicit format
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("fixed.zip");
+            let mut w = zip::ZipWriter::new(File::create(&archive).unwrap());
+            for name in std::iter::once("external/other/note").chain(names.iter().copied()) {
+                w.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(name.as_bytes()).unwrap();
+            }
+            w.finish().unwrap();
+            let sources = [
+                sqlite_dir_source("antigravity-acp", dir.path().join("legacy")),
+                sqlite_dir_source("antigravity-native", dir.path().join("cli")),
+                dir_source("other", dir.path().join("other")),
+            ];
+            let paths = [
+                sources[0].root.join("same.db"),
+                sources[1].root.join("same.db"),
+                sources[2].root.join("note"),
+            ];
+            for path in &paths {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"existing").unwrap();
+            }
+            let scan = scan_external_conflicts_with_sources(&archive, &sources);
+            let staged = dir.path().join("staged");
+            ZipArchive::new(File::open(&archive).unwrap())
+                .unwrap()
+                .extract(&staged)
+                .unwrap();
+            let restore = restore_external_with_sources(
+                &staged.join("external"),
+                &sources,
+                ConflictPolicy::Overwrite,
+                &CancellationToken::new(),
+            );
+            if let Some((legacy, native)) = expected {
+                let conflicts = scan.unwrap();
+                for (name, target) in [(legacy, &paths[0]), (native, &paths[1])] {
+                    assert!(conflicts.iter().any(
+                        |c| c.archive_path == name && c.target_path == target.to_string_lossy()
+                    ));
+                }
+                assert!(restore.unwrap().refused.is_empty());
+                assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), legacy);
+                assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), native);
+            } else {
+                assert!(scan.is_err());
+                assert!(restore.is_err());
+                for path in &paths {
+                    assert_eq!(std::fs::read(path).unwrap(), b"existing");
+                }
+            }
         }
     }
 
@@ -1681,6 +1830,32 @@ mod tests {
         let conflicts = scan_external_conflicts_with_sources(&zip_path, &sources).unwrap();
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert!(conflicts[0].archive_path.ends_with("rollout-x.jsonl"));
+    }
+
+    /// Antigravity's old standalone-server sessions are copied into the CLI's
+    /// tree only when reopened, so one never reopened exists ONLY in the legacy
+    /// tree — both trees must reach the archive, each restoring to its own
+    /// root, and neither root may widen to the token files beside it.
+    #[test]
+    fn antigravity_backs_up_both_the_cli_and_the_legacy_trees() {
+        let sources = external_transcript_sources();
+        let cli = sources.iter().find(|s| s.agent == "antigravity-native").unwrap();
+        let legacy = sources
+            .iter()
+            .find(|s| s.agent == "antigravity-acp")
+            .expect("legacy Antigravity sessions are not registered for backup");
+        assert!(cli.sqlite && legacy.sqlite);
+        assert!(!cli.is_file && !legacy.is_file);
+        assert!(
+            cli.root.ends_with("antigravity-cli/conversations"),
+            "{:?}",
+            cli.root
+        );
+        assert!(
+            legacy.root.ends_with("antigravity-acp/conversations"),
+            "{:?}",
+            legacy.root
+        );
     }
 
     /// Kimi's index is the only record of a session's working directory, so a

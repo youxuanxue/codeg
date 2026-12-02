@@ -199,6 +199,7 @@ mod tests {
                 description: String::new(),
             }],
             is_secret: secret,
+            allow_other: true,
         }
     }
 

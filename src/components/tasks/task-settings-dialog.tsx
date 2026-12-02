@@ -563,6 +563,9 @@ function TaskSettingsBody({
                         commit()
                       }}
                     />
+                    <p className="text-xs text-muted-foreground">
+                      {t("settingsAgentInheritanceHint")}
+                    </p>
                   </div>
                 </SettingRow>
               </SettingCard>
