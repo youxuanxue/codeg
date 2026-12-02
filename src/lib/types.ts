@@ -3017,6 +3017,8 @@ export interface BackgroundSettledInfo {
   tool_use_id?: string | null
   result?: string | null
   interim?: boolean
+  /** Folded into the running turn: update the launch card without announcing it. */
+  inline?: boolean
 }
 
 export type AcpEvent =
@@ -3329,8 +3331,8 @@ export type AcpEvent =
    * `<task-notification>` completions, the agent's continued work after them,
    * and cron//loop autonomous turns (which produce no wire events at all).
    * `turns` are UPSERTs keyed by `MessageTurn.id` into the conversation
-   * runtime store's background overlay; `settled` entries each raise one OS
-   * notification; `outstanding` mirrors into the connection for the idle-sweep
+   * runtime store's background overlay; non-inline, final settlements share one
+   * OS notification per batch; `outstanding` mirrors into the connection for the idle-sweep
    * exemption (nothing renders the count).
    */
   | {

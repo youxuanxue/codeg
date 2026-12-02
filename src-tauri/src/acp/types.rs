@@ -961,6 +961,9 @@ pub struct BackgroundSettledInfo {
     /// reads its result as interim, and no "finished" notification is raised.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interim: bool,
+    /// Delivered inside the running turn: update the card without a desktop notification.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline: bool,
 }
 
 /// Which settings surface drifted, so the frontend can word the

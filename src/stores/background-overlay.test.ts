@@ -28,6 +28,7 @@ import {
   BACKGROUND_TASK_MARKER,
   parseBackgroundTaskMarker,
 } from "@/lib/background-agent"
+import type { LiveMessage } from "@/contexts/acp-connections-context"
 import type { DbConversationDetail, MessageTurn } from "@/lib/types"
 
 vi.mock("@/lib/api", () => ({
@@ -431,6 +432,83 @@ describe("RESOLVE_BACKGROUND_TASK (in-memory launch-card flip)", () => {
     expect(final).not.toContain("interim")
     expect(session(7)!.pendingBackgroundSettlements).toEqual([])
   })
+
+  it.each([false, true])(
+    "keeps the running parent's visible card settled across stream updates and promotion (persisted copy: %s)",
+    async (persisted) => {
+      const ack = "Async agent launched successfully."
+      if (persisted) {
+        mockGetFolderConversation.mockResolvedValueOnce(
+          detail({ turns: [launchCardTurn("disk", settlement.toolUseId)] })
+        )
+        actions().fetchDetail(7)
+        await flushMicrotasks()
+      }
+      const live: LiveMessage = {
+        id: "parent",
+        role: "assistant",
+        startedAt: 0,
+        content: [
+          {
+            type: "tool_call",
+            info: {
+              tool_call_id: settlement.toolUseId,
+              title: "Agent",
+              kind: "other",
+              status: "completed",
+              content: ack,
+              raw_input: "{}",
+              raw_output_chunks: [],
+              raw_output_total_bytes: 0,
+              locations: null,
+              meta: null,
+              images: [],
+            },
+          },
+        ],
+      }
+      const visibleOutput = () =>
+        ackOutput(
+          selectTimelineTurns(useConversationRuntimeStore.getState(), 7)
+            .filter((t) => t.phase === "streaming")
+            .map((t) => t.turn),
+          settlement.toolUseId
+        )
+      actions().setLiveMessage(7, live, true)
+      expect(visibleOutput()).toBe(ack)
+      actions().resolveBackgroundTask(7, {
+        ...settlement,
+        interim: true,
+        result: "waiting",
+      })
+      expect(parseBackgroundTaskMarker(visibleOutput())).toMatchObject({
+        interim: true,
+        result: "waiting",
+      })
+      actions().resolveBackgroundTask(7, settlement)
+      actions().setLiveMessage(
+        7,
+        {
+          ...live,
+          content: [
+            ...live.content,
+            { type: "text", text: "parent continues" },
+          ],
+        },
+        true
+      )
+      const final = visibleOutput()
+      expect(parseBackgroundTaskMarker(final)).toMatchObject({
+        interim: false,
+        result: settlement.result,
+      })
+      actions().completeTurn(7)
+      expect(ackOutput(session(7)!.localTurns, settlement.toolUseId)).toBe(
+        final
+      )
+      expect(session(7)!.pendingBackgroundSettlements).toEqual([])
+    }
+  )
 
   it("queues a settlement whose launch turn hasn't promoted yet, then applies it at COMPLETE_TURN", () => {
     // Session exists (a user prompt is in flight) but the launch card is not in

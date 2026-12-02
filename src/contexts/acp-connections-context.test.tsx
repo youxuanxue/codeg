@@ -3615,74 +3615,77 @@ describe("out-of-turn wire guard + background activity", () => {
   // background work of its own still runs, and says it will notify again: no
   // task ended, so nothing is announced, but its card still flips to the
   // interim result.
-  it("background_activity announces no interim notification", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    const { notifyDesktop } = await import("@/lib/desktop-notification")
-    const notify = vi.mocked(notifyDesktop)
-    notify.mockClear()
-    h.requestWindowAttention.mockClear()
-    resetConversationRuntimeStore()
-    useConversationRuntimeStore.getState().actions.setExternalId(-9, "sess-1")
+  it.each(["inline", "interim"] as const)(
+    "background_activity updates %s cards without announcing them",
+    async (silentFlag) => {
+      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
+        await import("@/stores/conversation-runtime-store")
+      const { notifyDesktop } = await import("@/lib/desktop-notification")
+      const notify = vi.mocked(notifyDesktop)
+      notify.mockClear()
+      h.requestWindowAttention.mockClear()
+      resetConversationRuntimeStore()
+      useConversationRuntimeStore.getState().actions.setExternalId(-9, "sess-1")
 
-    const handlers = await mountOwnerConnection()
-    const interim = {
-      task_id: "agent1",
-      status: "completed",
-      summary: 'Agent "probe" is waiting on its own background work',
-      tool_use_id: "toolu_01",
-      result: "interim",
-      interim: true,
-    }
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-1",
-      outstanding: 1,
-      settled: [interim],
-      watermark: 100,
-    })
-    expect(notify).not.toHaveBeenCalled()
-    expect(h.requestWindowAttention).not.toHaveBeenCalled()
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(-9)
-        ?.pendingBackgroundSettlements
-    ).toEqual([
-      {
-        toolUseId: "toolu_01",
-        taskId: "agent1",
+      const handlers = await mountOwnerConnection()
+      const interim = {
+        task_id: "agent1",
         status: "completed",
         summary: 'Agent "probe" is waiting on its own background work',
+        tool_use_id: "toolu_01",
         result: "interim",
-        interim: true,
-      },
-    ])
-
-    // In a batch with a task that did finish, only that one is announced.
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-1",
-      outstanding: 1,
-      settled: [
-        { ...interim, task_id: "agent2", tool_use_id: "toolu_02" },
+        [silentFlag]: true,
+      }
+      emitAcpEvent(handlers, {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "background_activity",
+        session_id: "sess-1",
+        outstanding: 1,
+        settled: [interim],
+        watermark: 100,
+      })
+      expect(notify).not.toHaveBeenCalled()
+      expect(h.requestWindowAttention).not.toHaveBeenCalled()
+      expect(
+        useConversationRuntimeStore.getState().byConversationId.get(-9)
+          ?.pendingBackgroundSettlements
+      ).toEqual([
         {
-          task_id: "agent3",
+          toolUseId: "toolu_01",
+          taskId: "agent1",
           status: "completed",
-          summary: 'Agent "build" finished',
-          tool_use_id: "toolu_03",
-          result: "ok",
+          summary: 'Agent "probe" is waiting on its own background work',
+          result: "interim",
+          interim: silentFlag === "interim",
         },
-      ],
-      watermark: 200,
-    })
-    expect(notify).toHaveBeenCalledTimes(1)
-    expect(notify.mock.calls[0][1].body).toContain('Agent "build" finished')
+      ])
 
-    resetConversationRuntimeStore()
-  })
+      // In a batch with a task that did finish, only that one is announced.
+      emitAcpEvent(handlers, {
+        seq: 2,
+        connection_id: "spawned-conn",
+        type: "background_activity",
+        session_id: "sess-1",
+        outstanding: 1,
+        settled: [
+          { ...interim, task_id: "agent2", tool_use_id: "toolu_02" },
+          {
+            task_id: "agent3",
+            status: "completed",
+            summary: 'Agent "build" finished',
+            tool_use_id: "toolu_03",
+            result: "ok",
+          },
+        ],
+        watermark: 200,
+      })
+      expect(notify).toHaveBeenCalledTimes(1)
+      expect(notify.mock.calls[0][1].body).toContain('Agent "build" finished')
+
+      resetConversationRuntimeStore()
+    }
+  )
 
   // codeg ends a turn the moment the user stops it, so the reports closing its
   // open calls arrive out of turn — after the panel promoted it. They settle
