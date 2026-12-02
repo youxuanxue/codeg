@@ -1,4 +1,3 @@
-use crate::acp::temp_reclaim as codeg_temp_reclaim;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -74,6 +73,11 @@ pub struct AcpConnectParams {
     pub preferred_mode_id: Option<String>,
     #[serde(default)]
     pub preferred_config_values: Option<BTreeMap<String, String>>,
+    /// The conversation this connect opens, when it is an existing one: its
+    /// stored selection wins over the client's default (codeg#1179). Older
+    /// clients omit it and fall back to the session-id lookup.
+    #[serde(default)]
+    pub conversation_id: Option<i32>,
 }
 
 pub async fn acp_connect(
@@ -108,39 +112,78 @@ pub async fn acp_connect(
     )
     .await;
     let emitter = state.emitter.clone();
-    let connection_id = manager
-        .spawn_agent(
-            params.agent_type,
-            params.working_dir,
-            params.session_id,
-            runtime_env,
-            "web".to_string(),
-            emitter,
-            preferred_mode_id,
-            preferred_config_values,
-        )
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    let connection_id = acp_commands::spawn_with_conversation_selection(
+        manager,
+        &db.conn,
+        params.agent_type,
+        params.working_dir,
+        params.session_id,
+        runtime_env,
+        "web".to_string(),
+        emitter,
+        params.conversation_id,
+        preferred_mode_id,
+        preferred_config_values,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
 
     Ok(Json(connection_id))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AcpSetComposerModeParams {
+    pub connection_id: String,
+    #[serde(default)]
+    pub mode_id: Option<String>,
+    #[serde(default)]
+    pub initial: Option<bool>,
+}
+
+pub async fn acp_set_composer_mode(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpSetComposerModeParams>,
+) -> Result<Json<bool>, AppCommandError> {
+    let applied = state
+        .connection_manager
+        .set_composer_mode(
+            &params.connection_id,
+            params.mode_id,
+            params.initial.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(applied))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AcpDisconnectParams {
     pub connection_id: String,
+    #[serde(default)]
+    pub only_if_idle: bool,
 }
 
 pub async fn acp_disconnect(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpDisconnectParams>,
-) -> Result<Json<()>, AppCommandError> {
+) -> Result<Json<Option<bool>>, AppCommandError> {
     let manager = &state.connection_manager;
-    manager
-        .disconnect(&params.connection_id)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
+    let result = if params.only_if_idle {
+        manager
+            .release_idle(&params.connection_id, chrono::Utc::now())
+            .await
+            .map(Some)
+    } else {
+        manager
+            .disconnect(&params.connection_id)
+            .await
+            .map(|()| None)
+    };
+    result
+        .map(Json)
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -166,36 +209,65 @@ pub struct AcpPromptParams {
     pub conversation_id: Option<i32>,
     #[serde(default)]
     pub client_message_id: Option<String>,
+    /// An edited message's rewind (see the Tauri command of the same name).
+    #[serde(default)]
+    pub rewind: Option<crate::acp::rewind::RewindTarget>,
 }
 
 pub async fn acp_prompt(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpPromptParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    state
-        .connection_manager
-        .send_prompt_linked_with_message_id(
-            &state.db,
-            &params.connection_id,
-            params.blocks,
-            params.folder_id,
-            params.conversation_id,
-            None,
-            params.client_message_id,
-        )
-        .await
-        .map_err(|e| {
-            let message = e.to_string();
-            // A concurrent send while a turn is in flight is an expected,
-            // recoverable condition (409), not a server fault (500). The
-            // frontend re-queues the draft. Other errors stay 500.
-            match e {
-                AcpError::TurnInProgress => {
-                    AppCommandError::new(AppErrorCode::TurnInProgress, message)
-                }
-                _ => AppCommandError::task_execution_failed(message),
+    let manager = &state.connection_manager;
+    let sent = match params.rewind {
+        Some(rewind) => {
+            manager
+                .send_prompt_linked_rewinding(
+                    &state.db,
+                    &params.connection_id,
+                    params.blocks,
+                    params.folder_id,
+                    params.conversation_id,
+                    params.client_message_id,
+                    rewind,
+                )
+                .await
+        }
+        None => {
+            manager
+                .send_prompt_linked_with_message_id(
+                    &state.db,
+                    &params.connection_id,
+                    params.blocks,
+                    params.folder_id,
+                    params.conversation_id,
+                    None,
+                    params.client_message_id,
+                )
+                .await
+        }
+    };
+    sent.map_err(|e| {
+        let message = e.to_string();
+        // A concurrent send while a turn is in flight is an expected,
+        // recoverable condition (409), not a server fault (500). The
+        // frontend re-queues the draft. Other errors stay 500.
+        match e {
+            AcpError::TurnInProgress => AppCommandError::new(AppErrorCode::TurnInProgress, message),
+            // An edited message's rewind was declined: expected, nothing
+            // changed, and the client keeps its editor open.
+            AcpError::RewindRefused(_) => AppCommandError::new(AppErrorCode::InvalidInput, message),
+            // The conversation was moved to another folder: expected, and
+            // the client recovers by re-pointing its tab — not a fault.
+            AcpError::ConversationMoved { .. } => {
+                AppCommandError::new(AppErrorCode::InvalidInput, message)
             }
-        })?;
+            _ => AppCommandError::task_execution_failed(message),
+        }
+    })?;
+    // A person typed this in a codeg window: a dispatch they write in is
+    // theirs from now on.
+    crate::personal_agent::note_owner_prompt(&params.connection_id, params.conversation_id);
     Ok(Json(()))
 }
 
@@ -227,42 +299,26 @@ pub async fn acp_clear_binary_cache(
     Ok(Json(()))
 }
 
-pub async fn acp_scan_leaked_temp(
-) -> Result<Json<codeg_temp_reclaim::LeakedTempScan>, AppCommandError> {
-    let result = acp_commands::acp_scan_leaked_temp()
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpReclaimLeakedTempParams {
-    pub paths: Vec<String>,
-}
-
-pub async fn acp_reclaim_leaked_temp(
-    Json(params): Json<AcpReclaimLeakedTempParams>,
-) -> Result<Json<codeg_temp_reclaim::LeakedTempReclaim>, AppCommandError> {
-    let result = acp_commands::acp_reclaim_leaked_temp(params.paths)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpListAgentSkillsParams {
     pub agent_type: AgentType,
     pub workspace_path: Option<String>,
+    /// List dangling links under a skill's name too (owner `broken`).
+    #[serde(default)]
+    pub include_broken: Option<bool>,
 }
 
 pub async fn acp_list_agent_skills(
     Json(params): Json<AcpListAgentSkillsParams>,
 ) -> Result<Json<AgentSkillsListResult>, AppCommandError> {
-    let result = acp_commands::acp_list_agent_skills(params.agent_type, params.workspace_path)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    let result = acp_commands::acp_list_agent_skills_with(
+        params.agent_type,
+        params.workspace_path,
+        params.include_broken.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(result))
 }
 
@@ -312,21 +368,26 @@ pub struct AcpSaveAgentSkillParams {
     pub content: String,
     pub workspace_path: Option<String>,
     pub layout: Option<AgentSkillLayout>,
+    /// A new skill: refused when the id is already used (`id_taken`).
+    #[serde(default)]
+    pub create: Option<bool>,
 }
 
 pub async fn acp_save_agent_skill(
+    Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpSaveAgentSkillParams>,
 ) -> Result<Json<AgentSkillItem>, AppCommandError> {
-    let skill = acp_commands::acp_save_agent_skill(
+    let skill = acp_commands::acp_save_agent_skill_core(
+        &state.emitter,
         params.agent_type,
         params.scope,
         params.skill_id,
         params.content,
         params.workspace_path,
         params.layout,
+        params.create.unwrap_or(false),
     )
-    .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    .await?;
     Ok(Json(skill))
 }
 
@@ -337,20 +398,32 @@ pub struct AcpDeleteAgentSkillParams {
     pub scope: AgentSkillScope,
     pub skill_id: String,
     pub workspace_path: Option<String>,
+    /// Say what the delete would do (who else loses the skill), do nothing.
+    #[serde(default)]
+    pub preflight: Option<bool>,
+    /// The `ack` the preflight returned, for a delete in a folder other
+    /// agents read.
+    #[serde(default)]
+    pub ack: Option<String>,
 }
 
 pub async fn acp_delete_agent_skill(
+    Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpDeleteAgentSkillParams>,
-) -> Result<Json<()>, AppCommandError> {
-    acp_commands::acp_delete_agent_skill(
+) -> Result<Json<acp_commands::SkillPageDeleteResult>, AppCommandError> {
+    let result = acp_commands::acp_delete_agent_skill_core(
+        &state.emitter,
         params.agent_type,
         params.scope,
         params.skill_id,
         params.workspace_path,
+        acp_commands::SkillPageDeleteConfirm {
+            preflight: params.preflight.unwrap_or(false),
+            ack: params.ack,
+        },
     )
-    .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
+    .await?;
+    Ok(Json(result))
 }
 
 // --- Pattern C: ConnectionManager handlers ---
@@ -470,6 +543,18 @@ pub async fn acp_cancel(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpConnectionIdParams>,
 ) -> Result<Json<()>, AppCommandError> {
+    // A personal agent's handed-out work: the owner stopping it (D2),
+    // through to its end even if this request is dropped.
+    let conn = params.connection_id.clone();
+    let stopped = crate::commands::personal_agent::on_own_task(async move {
+        crate::personal_agent::stop::note_owner_cancel(&conn)
+            .await
+            .map_err(AppCommandError::task_execution_failed)
+    })
+    .await?;
+    if stopped {
+        return Ok(Json(()));
+    }
     let manager = &state.connection_manager;
     manager
         .cancel(&state.db.conn, &params.connection_id)
@@ -652,6 +737,7 @@ pub async fn acp_find_connection_for_conversation(
 ) -> Result<Json<Option<crate::acp::ConversationConnectionInfo>>, AppCommandError> {
     let info = acp_commands::acp_find_connection_for_conversation_core(
         &state.connection_manager,
+        &state.db.conn,
         params.conversation_id,
         params.session_id.as_deref(),
         params.agent_type,
@@ -704,6 +790,10 @@ pub struct AcpUpdateAgentEnvParams {
     pub enabled: bool,
     pub env: BTreeMap<String, String>,
     pub model_provider_id: Option<i32>,
+    #[serde(default)]
+    pub model_provider_protocol: Option<crate::models::model_provider::ProviderProtocol>,
+    #[serde(default)]
+    pub model_provider_model: Option<String>,
 }
 
 pub async fn acp_update_agent_env(
@@ -716,7 +806,11 @@ pub async fn acp_update_agent_env(
         params.agent_type,
         params.enabled,
         params.env,
-        params.model_provider_id,
+        acp_commands::ProviderBindingRequest::from_args(
+            params.model_provider_id,
+            params.model_provider_protocol,
+            params.model_provider_model,
+        ),
         db,
         &state.connection_manager,
         &state.data_dir,
@@ -998,10 +1092,20 @@ pub async fn acp_list_pi_model_capabilities(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpLoadDeepSeekModelCatalogParams {
+    /// The deepseek-acp version the settings page judges by (installed, else
+    /// pinned): it decides which document holds the catalog.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
 pub async fn acp_load_deepseek_model_catalog(
+    Json(params): Json<AcpLoadDeepSeekModelCatalogParams>,
 ) -> Result<Json<deepseek_settings_commands::DeepSeekModelCatalog>, AppCommandError> {
     Ok(Json(
-        deepseek_settings_commands::load_deepseek_model_catalog_core(),
+        deepseek_settings_commands::load_deepseek_model_catalog_core(params.version.as_deref()),
     ))
 }
 
@@ -1012,6 +1116,9 @@ pub struct AcpUpdateDeepSeekModelCatalogParams {
     /// is inherited again.
     #[serde(default)]
     pub models: Option<Vec<deepseek_settings_commands::DeepSeekCatalogModel>>,
+    /// As in [`AcpLoadDeepSeekModelCatalogParams::version`].
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 pub async fn acp_update_deepseek_model_catalog(
@@ -1019,7 +1126,37 @@ pub async fn acp_update_deepseek_model_catalog(
     Json(params): Json<AcpUpdateDeepSeekModelCatalogParams>,
 ) -> Result<Json<()>, AppCommandError> {
     let emitter = state.emitter.clone();
-    deepseek_settings_commands::update_deepseek_model_catalog_core(params.models, &emitter)
+    deepseek_settings_commands::update_deepseek_model_catalog_core(
+        params.models,
+        params.version.as_deref(),
+        &emitter,
+    )
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(()))
+}
+
+pub async fn acp_load_deepseek_provider_routes(
+) -> Result<Json<deepseek_settings_commands::DeepSeekProviderRoutes>, AppCommandError> {
+    Ok(Json(
+        deepseek_settings_commands::load_deepseek_provider_routes_core(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpUpdateDeepSeekProviderRoutesParams {
+    /// Absent (or empty) clears the stored routes so only the official
+    /// DeepSeek route remains.
+    #[serde(default)]
+    pub routes: Option<Vec<deepseek_settings_commands::DeepSeekProviderRoute>>,
+}
+
+pub async fn acp_update_deepseek_provider_routes(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpUpdateDeepSeekProviderRoutesParams>,
+) -> Result<Json<()>, AppCommandError> {
+    let emitter = state.emitter.clone();
+    deepseek_settings_commands::update_deepseek_provider_routes_core(params.routes, &emitter)
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
 }
@@ -1038,6 +1175,66 @@ pub async fn acp_validate_pi_command(
     )))
 }
 
+/// A no-extractor handler: Axum drops the request body without polling it.
+/// Old clients receive an actionable error even for malformed or oversized JSON.
+async fn retired_antigravity_login() -> (axum::http::StatusCode, Json<AppCommandError>) {
+    (
+        axum::http::StatusCode::GONE,
+        Json(AppCommandError::task_execution_failed(
+            acp_commands::ANTIGRAVITY_LOGIN_MIGRATION,
+        )),
+    )
+}
+
+pub(crate) fn retired_antigravity_login_routes() -> axum::Router {
+    use axum::routing::post;
+    axum::Router::new()
+        .route(
+            "/acp_antigravity_login_start",
+            post(retired_antigravity_login),
+        )
+        .route(
+            "/acp_antigravity_login_finish",
+            post(retired_antigravity_login),
+        )
+        .route(
+            "/acp_antigravity_login_cancel",
+            post(retired_antigravity_login),
+        )
+}
+
+#[cfg(test)]
+mod retired_antigravity_login_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body, Bytes},
+        http::{Request, StatusCode},
+    };
+    use tower_service::Service;
+
+    #[tokio::test]
+    async fn retired_antigravity_routes_never_poll_legacy_payloads() {
+        let mut router = retired_antigravity_login_routes();
+        for suffix in ["start", "finish", "cancel"] {
+            // Polling this body (including by a JSON extractor) would fail the test.
+            let stream = futures_util::stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
+                    panic!("retired login route read its body")
+                },
+            );
+            let req = Request::post(format!("/acp_antigravity_login_{suffix}"))
+                .header("content-type", "application/json")
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let response = router.call(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::GONE);
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            let error: AppCommandError = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error.message, acp_commands::ANTIGRAVITY_LOGIN_MIGRATION);
+        }
+    }
+}
+
 pub async fn acp_sync_antigravity_settings(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<crate::acp::connection::AntigravitySyncReport>, AppCommandError> {
@@ -1045,53 +1242,6 @@ pub async fn acp_sync_antigravity_settings(
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(result))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpAntigravityLoginStartParams {
-    pub method_id: String,
-}
-
-pub async fn acp_antigravity_login_start(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpAntigravityLoginStartParams>,
-) -> Result<Json<crate::acp::antigravity_login::AntigravityLoginStart>, AppCommandError> {
-    let result = acp_commands::acp_antigravity_login_start_core(&state.db, params.method_id)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpAntigravityLoginFinishParams {
-    pub handle: String,
-    pub redirect: String,
-}
-
-pub async fn acp_antigravity_login_finish(
-    Json(params): Json<AcpAntigravityLoginFinishParams>,
-) -> Result<Json<crate::acp::antigravity_login::AntigravityLoginOutcome>, AppCommandError> {
-    let result = acp_commands::acp_antigravity_login_finish_core(params.handle, params.redirect)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpAntigravityLoginCancelParams {
-    pub handle: String,
-}
-
-pub async fn acp_antigravity_login_cancel(
-    Json(params): Json<AcpAntigravityLoginCancelParams>,
-) -> Result<Json<()>, AppCommandError> {
-    acp_commands::acp_antigravity_login_cancel_core(params.handle)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
 }
 
 pub async fn acp_antigravity_sign_out(
@@ -1601,6 +1751,7 @@ mod tests {
 
     /// The editor reopens what it just saved from this response, so the web
     /// endpoint must return the saved item as the desktop command does.
+    #[cfg(not(windows))] // a home of its own: `skills::tests::with_hermetic_home`
     #[tokio::test]
     async fn skill_save_returns_the_item_the_web_editor_needs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1613,7 +1764,17 @@ mod tests {
             "layout": "markdown_file"
         }))
         .unwrap();
-        let response = acp_save_agent_skill(Json(params)).await.unwrap();
+        // The handler announces the change through the server's emitter, and
+        // the save consults Codeg's skill store: under a home of the test's own.
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, tmp.path().join("data")));
+        let home = tempfile::tempdir().unwrap();
+        let response = crate::skills::tests::with_hermetic_home(
+            home.path(),
+            acp_save_agent_skill(Extension(state), Json(params)),
+        )
+        .await
+        .unwrap();
         let value = serde_json::to_value(response.0).unwrap();
         assert_eq!(value["id"], "web-skill");
         assert_eq!(value["scope"], "project");

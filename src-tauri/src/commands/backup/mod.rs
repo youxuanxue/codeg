@@ -85,7 +85,7 @@ mod tauri_commands {
     use super::core::{create_backup_core, scan_external_conflicts_core, BackupInputs, BackupOptions};
     use super::external::ExternalConflict;
     use super::manifest::BackupManifest;
-    use super::restore::{stage_restore_core, ExternalRestoreMode, StagedRestore};
+    use super::restore::{stage_restore_for_mode, ExternalRestoreMode, StagedRestore};
     use super::source::{
         prepare_source_core, release_source_core, resolve_prepared_zip, PreparedSource,
     };
@@ -128,7 +128,7 @@ mod tauri_commands {
     ) -> Result<BackupManifest, AppCommandError> {
         let data_dir = resolve_data_dir(&app)?;
         let (op_id, cancel) = transfer.register_transfer().await;
-        let emitter = EventEmitter::Tauri(app.clone());
+        let emitter = EventEmitter::from_app(&app);
         let inputs = BackupInputs {
             conn: &db.conn,
             data_dir: &data_dir,
@@ -190,9 +190,9 @@ mod tauri_commands {
         let data_dir = resolve_data_dir(&app)?;
         let zip = resolve_prepared_zip(&data_dir, &source_id)?;
         let (op_id, cancel) = transfer.register_transfer().await;
-        let emitter = EventEmitter::Tauri(app.clone());
+        let emitter = EventEmitter::from_app(&app);
         let result =
-            stage_restore_core(&zip, &data_dir, &emitter, &op_id, &cancel).await;
+            stage_restore_for_mode(&zip, &data_dir, &emitter, &op_id, &cancel, external_mode.unwrap_or_default()).await;
         transfer.finish_transfer(&op_id).await;
         let mut staged = result?;
         // Dispatched here, not inside the engine: this is the layer that can

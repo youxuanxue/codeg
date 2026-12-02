@@ -33,6 +33,7 @@ const probeSelections = vi.hoisted(() => ({
 }))
 
 vi.mock("@/lib/api", () => ({
+  workTaskGet: vi.fn().mockRejectedValue(new Error("not in this test")),
   gitListAllBranches: () =>
     Promise.resolve({
       local: ["main"],
@@ -438,7 +439,7 @@ describe("TaskEditorDialog agent", () => {
     expect(config.config_values).toEqual({})
   })
 
-  it("keeps inheriting the task settings' agent while the pill shows it", async () => {
+  it("inherits the displayed agent and mode rather than freezing either on create", async () => {
     inheritance.settingsAgent = "codex"
     inheritance.settingsModeId = "auto"
     registry(agent("claude_code"), agent("codex"))
@@ -448,13 +449,12 @@ describe("TaskEditorDialog agent", () => {
     expect(await screen.findByText(INHERITED_HINT)).toBeInTheDocument()
 
     const config = await saveBrief(user, onSubmit)
-    // Nothing frozen: the task follows the settings live.
     expect(config.agent_type).toBeNull()
     expect(config.mode_id).toBeNull()
     expect(config.config_values).toEqual({})
   })
 
-  it("keeps inheriting the task settings' agent even when the placeholder is disabled", async () => {
+  it("inherits the configured agent even when the initial placeholder is disabled", async () => {
     // The placeholder is substituted before the settings answer; the settings'
     // own agent then takes over and is inherited as usual.
     inheritance.settingsAgent = "open_code"
@@ -472,7 +472,7 @@ describe("TaskEditorDialog agent", () => {
     expect(config.agent_type).toBeNull()
   })
 
-  it("keeps inheriting the folder's default agent while the pill shows it", async () => {
+  it("follows the folder default without pinning it to the task", async () => {
     inheritance.folderDefault = "codex"
     registry(agent("claude_code"), agent("codex"))
     const user = userEvent.setup()

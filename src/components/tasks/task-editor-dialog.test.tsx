@@ -12,6 +12,7 @@ vi.mock("@/hooks/use-acp-agents", () => ({
 }))
 
 vi.mock("@/lib/api", () => ({
+  workTaskGet: vi.fn().mockRejectedValue(new Error("not in this test")),
   gitListAllBranches: (...args: unknown[]) => branchesMock(...args),
   workTaskFallbackAgent: () => Promise.resolve("cursor"),
   workTaskSettingsEffective: () =>
