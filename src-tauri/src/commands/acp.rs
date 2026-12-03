@@ -12196,9 +12196,7 @@ fn is_codex_catalog_id(id: &str) -> bool {
 }
 
 /// A Claude model id, including a Bedrock-style `….anthropic.claude-…` spelling.
-/// These stay out of the launch `modelPicker`: the composer already merges them,
-/// and a concrete id there would be preferred over the family alias.
-pub(crate) fn is_claude_catalog_id(id: &str) -> bool {
+fn is_claude_catalog_id(id: &str) -> bool {
     id.starts_with("claude-") || id.contains(".anthropic.claude-")
 }
 

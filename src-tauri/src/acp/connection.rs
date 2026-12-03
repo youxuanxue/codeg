@@ -3152,8 +3152,8 @@ pub async fn spawn_agent_connection(
     initial_state.trae_pat_sign_in =
         agent_type == AgentType::Trae && crate::acp::trae::pat_sign_in_requested(&runtime_env);
     // The `/model` picker rows codeg adds for this Claude, named by every
-    // session request of the connection. Non-Claude ids from the cc-switch
-    // catalog ride along: the adapter rejects a model it does not list, so a
+    // session request of the connection. All selectable cc-switch catalog
+    // ids ride along: the adapter rejects a model it does not list, so a
     // row that exists only in the composer's merged list cannot be selected.
     if agent_type == AgentType::ClaudeCode {
         initial_state.claude_settings =
@@ -4646,19 +4646,13 @@ fn map_session_config_options(
         .collect()
 }
 
-/// Launch settings for a Claude session: the stored picker rows, then every
-/// non-Claude id from `catalog`. Claude ids stay out of this object. The
-/// composer merges those itself, and pinning a concrete id here would make the
-/// adapter prefer it over the family alias.
+/// Register the same provider ids the composer offers. A family alias such as
+/// `opus` need not resolve to the specific version selected from the catalog.
 fn claude_launch_settings(
     runtime_env: &BTreeMap<String, String>,
     catalog: &[(String, String, Option<String>)],
 ) -> Option<serde_json::Value> {
-    let extra_ids: Vec<String> = catalog
-        .iter()
-        .filter(|(id, _, _)| !crate::commands::acp::is_claude_catalog_id(id))
-        .map(|(id, _, _)| id.clone())
-        .collect();
+    let extra_ids: Vec<String> = catalog.iter().map(|(id, _, _)| id.clone()).collect();
     crate::acp::claude_model_picker::launch_settings_with(runtime_env, &extra_ids)
 }
 
@@ -29740,7 +29734,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_launch_settings_sends_non_claude_catalog_ids() {
+    fn claude_launch_settings_registers_the_entire_selectable_catalog() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.json"),
@@ -29767,8 +29761,10 @@ mod tests {
             claude_launch_settings(&env, &catalog),
             Some(serde_json::json!({"modelPicker": {"options": [
                 {"model": "mine"},
+                {"model": "claude-opus-5-5"},
                 {"model": "gpt-5.6"},
                 {"model": "gpt-image-2"},
+                {"model": "us.anthropic.claude-sonnet-5"},
                 {"model": "qwen-plus"},
             ]}}))
         );

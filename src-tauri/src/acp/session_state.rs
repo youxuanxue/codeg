@@ -405,8 +405,8 @@ pub struct SessionState {
     /// These are merged into Claude's ACP model selector at establishment so
     /// a gateway's real catalog (for example `claude-opus-5-5`, `gpt-5.6`,
     /// `deepseek-v4-pro`) remains selectable even when the adapter only
-    /// advertises family aliases. Non-Claude ids are also sent in the launch
-    /// `modelPicker`, which is what makes the adapter accept them.
+    /// advertises family aliases. For Claude, the same catalog is sent in the
+    /// launch `modelPicker` so the adapter accepts the exact ids.
     pub claude_model_catalog: Vec<(String, String, Option<String>)>,
     /// Model ids supplied by the cc-switch unified provider catalog for Gemini
     /// CLI (`GOOGLE_GEMINI_BASE_URL` / `~/.gemini/.env`), merged into Gemini's
