@@ -3899,6 +3899,9 @@
       },
       "permissionDialog": {
         "subtitle": "エージェントがこのターンを続行するための許可を要求しています。",
+        "geminiUntrustedArgs": "コマンドの引数が信頼できない内容と一致したため、Gemini は YOLO モードでも確認を求めています。",
+        "geminiModifiedBuild": "ビルドファイルが変更されたため、Gemini はビルドやテストの実行前に確認を求めています。",
+        "geminiSessionScope": "このセッションで許可しても、信頼できない新しい引数がある場合は再度確認が必要です。",
         "networkRequest": "サンドボックス外へのネットワークリクエスト",
         "networkQuestion": "この接続を許可しますか？",
         "networkHost": "ホスト",

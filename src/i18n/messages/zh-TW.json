@@ -3899,6 +3899,9 @@
       },
       "permissionDialog": {
         "subtitle": "Agent 請求繼續目前輪次的權限。",
+        "geminiUntrustedArgs": "Gemini 發現指令參數與不受信任的內容相符，即使在 YOLO 模式下也需要確認。",
+        "geminiModifiedBuild": "建置檔已修改，Gemini 需要你確認後再執行建置或測試。",
+        "geminiSessionScope": "允許本次工作階段後，遇到新的不受信任參數仍會詢問。",
         "networkRequest": "沙箱外的網路請求",
         "networkQuestion": "允許這個連線嗎？",
         "networkHost": "主機",

@@ -3899,6 +3899,9 @@
       },
       "permissionDialog": {
         "subtitle": "에이전트가 이 턴을 계속하기 위한 권한을 요청합니다.",
+        "geminiUntrustedArgs": "Gemini가 신뢰할 수 없는 콘텐츠와 일치하는 명령 인수를 감지했습니다. YOLO 모드에서도 확인이 필요합니다.",
+        "geminiModifiedBuild": "빌드 파일이 변경되어 Gemini가 빌드나 테스트를 실행하기 전에 확인을 요청합니다.",
+        "geminiSessionScope": "이 세션에서 허용해도 신뢰할 수 없는 새 인수가 있으면 다시 묻습니다.",
         "networkRequest": "샌드박스 외부로의 네트워크 요청",
         "networkQuestion": "이 연결을 허용할까요?",
         "networkHost": "호스트",

@@ -3899,6 +3899,9 @@
       },
       "permissionDialog": {
         "subtitle": "O agente solicita permissão para continuar este turno.",
+        "geminiUntrustedArgs": "O Gemini detectou argumentos que correspondem a conteúdo não confiável. É preciso confirmar mesmo no modo YOLO.",
+        "geminiModifiedBuild": "Os arquivos de compilação foram alterados. O Gemini pede confirmação antes de compilar ou executar testes.",
+        "geminiSessionScope": "A permissão para esta sessão não cobre novos argumentos não confiáveis.",
         "networkRequest": "Solicitação de rede fora do sandbox",
         "networkQuestion": "Permitir esta conexão?",
         "networkHost": "Host",

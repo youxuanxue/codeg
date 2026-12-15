@@ -113,6 +113,7 @@ mod tests {
             .arg("--test")
             .arg(compat.join("artifacts.test.mjs"))
             .arg(compat.join("retry-fallback.test.mjs"))
+            .arg(compat.join("shell-warnings.test.mjs"))
             .output()
             .unwrap();
         assert!(

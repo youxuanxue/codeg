@@ -55,7 +55,10 @@ const MAX_ASSISTANT_BRIEF_FRAME_BYTES: usize = 256 * 1024;
 
 const GEMINI_TEMP_FRAME_KIND: &str = "codeg_internal_gemini_temp";
 const GEMINI_TEMP_FRAME_BODY_PREFIX: &str = "{\"kind\":\"codeg_internal_gemini_temp\"";
-const GEMINI_TEMP_FRAME_VERSION: u8 = 1;
+const GEMINI_TEMP_FRAME_VERSION: u8 = 2;
+const GEMINI_SCRIPT_GUIDANCE: &str = " For repeated processing, prefer reusing a reviewed script \
+with validated inputs over regenerating long inline shell commands. Verify external URLs and \
+paths before use. Never hide inputs or bypass a requested confirmation.";
 
 pub fn render_gemini_temp_contract() -> String {
     let descriptor = FrameDescriptor::fresh(GEMINI_TEMP_FRAME_KIND, GEMINI_TEMP_FRAME_VERSION);
@@ -74,10 +77,15 @@ validation; a staged path is a copy, so edits to it do not update the original."
 // Keep exactly three newline-terminated lines for the shared transcript
 // sanitizer. Contract wording changes must bump GEMINI_TEMP_FRAME_VERSION.
 fn render_gemini_temp_body(descriptor: &FrameDescriptor) -> String {
+    // Reproduce v1 byte-for-byte when sanitizing older Gemini transcripts.
+    let guidance = if descriptor.version == 1 {
+        ""
+    } else {
+        GEMINI_SCRIPT_GUIDANCE
+    };
     let descriptor = serde_json::to_string(descriptor).expect("serializable descriptor");
     format!(
-        "{descriptor}\nCodeg Gemini temporary artifact contract:\n{}\n",
-        TEMP_CONTRACT
+        "{descriptor}\nCodeg Gemini temporary artifact contract:\n{TEMP_CONTRACT}{guidance}\n"
     )
 }
 
@@ -88,7 +96,8 @@ fn accepts_gemini_temp_body(candidate: &str) -> bool {
     let Ok(descriptor) = serde_json::from_str::<FrameDescriptor>(line) else {
         return false;
     };
-    descriptor.is(GEMINI_TEMP_FRAME_KIND, GEMINI_TEMP_FRAME_VERSION)
+    (descriptor.is(GEMINI_TEMP_FRAME_KIND, GEMINI_TEMP_FRAME_VERSION)
+        || descriptor.is(GEMINI_TEMP_FRAME_KIND, 1))
         && render_gemini_temp_body(&descriptor) == candidate
 }
 /// The operation frame: the ledger id of a send the personal agent makes into a
@@ -1534,6 +1543,20 @@ mod tests {
         match block {
             PromptInputBlock::Text { text } => text,
             _ => panic!("expected text block"),
+        }
+    }
+
+    #[test]
+    fn gemini_temp_guidance_preserves_v1_history_and_user_prose() {
+        let current = render_gemini_temp_contract();
+        assert!(current.contains(GEMINI_SCRIPT_GUIDANCE));
+        let old = current
+            .replace("\"version\":2", "\"version\":1")
+            .replace(GEMINI_SCRIPT_GUIDANCE, "");
+        for frame in [current, old] {
+            assert_eq!(strip_internal_frames(&format!("task{frame}")), "task");
+            let edited = frame.replace("temporary artifact contract", "user notes");
+            assert_eq!(strip_internal_frames(&edited), edited);
         }
     }
 

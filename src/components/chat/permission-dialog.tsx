@@ -32,7 +32,7 @@ interface PermissionDialogProps {
   permission: PendingPermission | null
   onRespond: (requestId: string, optionId: string) => void
   /**
-   * Which agent asked. Only used to localise option labels an agent hardcodes
+   * Which agent asked. Used for Gemini's shell warnings and to localise labels
    * in one language (`deepseek-acp` ships Simplified Chinese with no locale
    * switch); optional so a caller with no agent in scope keeps today's verbatim
    * rendering.
@@ -97,6 +97,21 @@ export function PermissionDialog({
   // ones still behind this card has to be visible or they read as a hang.
   const queued = permission.queued ?? 0
   const hasOptionChanges = Object.keys(optionChanges).length > 0
+  const shell = agentType === "gemini" ? parsed.geminiShell : null
+  // Gemini 0.73's ShellToolInvocation puts the full command in title. A
+  // restored request may lack the live call that normally supplies rawInput.
+  const command = parsed.command ?? (shell ? parsed.title : null)
+  const shellWarnings = shell
+    ? [
+        shell.untrustedArgs && t("geminiUntrustedArgs"),
+        shell.modifiedBuildFiles && t("geminiModifiedBuild"),
+        shell.untrustedArgs &&
+          options.some((opt) => opt.option_id === "proceed_always") &&
+          t("geminiSessionScope"),
+      ]
+        .filter(Boolean)
+        .join(" ")
+    : null
 
   const hasFileChanges = parsed.fileChanges.length > 0
   const hasPlan =
@@ -110,7 +125,7 @@ export function PermissionDialog({
   const networkHost = parsed.networkHost
   const hasOtherStructured =
     Boolean(networkHost) ||
-    Boolean(parsed.command) ||
+    Boolean(command) ||
     hasFileChanges ||
     hasPlan ||
     hasPlanMarkdown ||
@@ -148,7 +163,8 @@ export function PermissionDialog({
               the only place codex-acp ≥1.7.0 still carries it. Wraps rather
               than truncating: this is the sentence the decision rests on. */}
           <p className="text-xs text-muted-foreground">
-            {parsed.reason ??
+            {shellWarnings ??
+              parsed.reason ??
               (networkHost ? t("networkQuestion") : t("subtitle"))}
           </p>
         </div>
@@ -179,13 +195,13 @@ export function PermissionDialog({
           </div>
         )}
 
-        {parsed.command && (
+        {command && (
           <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
             <div className="flex items-center gap-1 text-xs text-muted-foreground">
               <Terminal className="h-3.5 w-3.5" />
               <span>{t("command")}</span>
             </div>
-            <CodeBlock code={parsed.command} language="bash" />
+            <CodeBlock code={command} language="bash" />
             {parsed.cwd && (
               <div className="break-all text-xs text-muted-foreground">
                 {t("cwd", { cwd: parsed.cwd })}
