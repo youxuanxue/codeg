@@ -230,9 +230,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_localhost_name_reaches_a_server_on_either_loopback() {
-        let v6 = tokio::net::TcpListener::bind("[::1]:0").await;
-        // Some CI hosts have no IPv6 loopback; the IPv4 case still runs.
-        if let Ok(listener) = v6 {
+        // dial tries IPv4 first. Reserve both families on the same port so
+        // an unrelated IPv4 listener cannot intercept the IPv6 fallback.
+        let mut attempts = 0;
+        let v6 = loop {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+                Ok(listener) => break Some((listener, socket)),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    attempts += 1;
+                    assert!(attempts < 16, "no free dual-stack loopback port: {e}");
+                }
+                // Some CI hosts have no IPv6 loopback; the IPv4 case still runs.
+                Err(_) => break None,
+            }
+        };
+        if let Some((listener, _reservation)) = v6 {
             let port = listener.local_addr().unwrap().port();
             let accept = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
             let stream = dial("dev.localhost", port, TunnelPolicy::Private).await.unwrap();

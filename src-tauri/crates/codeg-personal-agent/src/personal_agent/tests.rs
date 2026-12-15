@@ -20846,6 +20846,13 @@ async fn a_plan_hands_each_step_out_once_the_steps_it_waits_for_are_done_and_end
         "{}",
         done.summary
     );
+    // advance_plan_now enqueues the summary before refreshing the card.
+    // Wait for that pass to release the lock before reading the notice.
+    drop(
+        tokio::time::timeout(std::time::Duration::from_secs(4), primary.plan_lock.lock())
+            .await
+            .expect("the final plan pass finished"),
+    );
     let (n, data) = plan_card(&primary, id).await;
     assert_eq!(
         n.state,
