@@ -3834,6 +3834,9 @@
       },
       "permissionDialog": {
         "subtitle": "Agent 请求继续当前轮次的权限。",
+        "geminiUntrustedArgs": "Gemini 发现命令参数与不可信内容匹配，即使在 YOLO 模式下也需要确认。",
+        "geminiModifiedBuild": "构建文件已修改，Gemini 需要你确认后再运行构建或测试。",
+        "geminiSessionScope": "允许本次会话后，遇到新的不可信参数仍会询问。",
         "networkRequest": "沙箱外的网络请求",
         "networkQuestion": "允许这个连接吗？",
         "networkHost": "主机",

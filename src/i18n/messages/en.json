@@ -3834,6 +3834,9 @@
       },
       "permissionDialog": {
         "subtitle": "Agent requests permission to continue this turn.",
+        "geminiUntrustedArgs": "Gemini found command arguments matching untrusted content. Confirmation is required even in YOLO mode.",
+        "geminiModifiedBuild": "Build files changed. Gemini needs confirmation before running a build or test.",
+        "geminiSessionScope": "Session approval does not cover new untrusted arguments.",
         "networkRequest": "Network request outside the sandbox",
         "networkQuestion": "Allow this connection?",
         "networkHost": "Host",

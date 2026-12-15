@@ -3834,6 +3834,9 @@
       },
       "permissionDialog": {
         "subtitle": "يطلب الوكيل إذنًا لمتابعة هذا الدور.",
+        "geminiUntrustedArgs": "رصد Gemini وسائط أمر تطابق محتوى غير موثوق به. يلزم التأكيد حتى في وضع YOLO.",
+        "geminiModifiedBuild": "تغيّرت ملفات البناء. يطلب Gemini التأكيد قبل تشغيل البناء أو الاختبارات.",
+        "geminiSessionScope": "لا تشمل موافقة الجلسة الوسائط الجديدة غير الموثوق بها.",
         "networkRequest": "طلب شبكة خارج بيئة العزل",
         "networkQuestion": "هل تسمح بهذا الاتصال؟",
         "networkHost": "المضيف",
