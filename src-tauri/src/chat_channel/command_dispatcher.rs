@@ -78,6 +78,11 @@ pub fn spawn_command_dispatcher(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut config = CommandConfigCache::new();
+        // `/approve` and `/deny` replies waiting for their connection to
+        // settle the answer (see `DispatchResponse::settlement`). Each ends
+        // when its connection settles or goes away; whatever is still
+        // running when the dispatcher stops is aborted with it.
+        let mut settling = tokio::task::JoinSet::new();
 
         while let Some(cmd) = command_rx.recv().await {
             // A group reply that does not mention the bot is let through only
@@ -89,6 +94,7 @@ pub fn spawn_command_dispatcher(
             {
                 continue;
             }
+            while settling.try_join_next().is_some() {}
             let text = cmd.command_text.trim();
             tracing::info!(
                 "[ChatChannel] received command from channel={} sender={}: {:?}",
@@ -128,7 +134,7 @@ pub fn spawn_command_dispatcher(
                 continue;
             }
 
-            let response = dispatch_command(
+            let mut response = dispatch_command(
                 text,
                 &config.prefix,
                 &db_conn,
@@ -144,6 +150,29 @@ pub fn spawn_command_dispatcher(
                 config.lang,
             )
             .await;
+
+            // The answer is already with its connection, in command order;
+            // waiting for it to settle (the reply depends on it) happens off
+            // this loop, which every channel's commands go through.
+            if let Some(submitted) = response.settlement.take() {
+                let db = db_conn.clone();
+                let manager = manager.clone_ref();
+                let channel_id = cmd.channel_id;
+                let command_text = text.to_string();
+                let target = response.target.clone();
+                settling.spawn(async move {
+                    let message = submitted.finish(&db).await;
+                    send_dispatch_message(
+                        &db,
+                        &manager,
+                        channel_id,
+                        &command_text,
+                        DispatchMessage::Rich(message),
+                        target,
+                    )
+                    .await;
+                });
+            }
 
             if response.message.is_none()
                 && response.extra_messages.is_empty()
@@ -166,7 +195,10 @@ pub fn spawn_command_dispatcher(
 
             if let Some(action) = response.post_action {
                 if let Some((message, target)) =
-                    session_commands::handle_post_action(action, &db_conn, &conn_mgr, &bridge).await
+                    session_commands::handle_post_action(
+                        action, &db_conn, &conn_mgr, &bridge, &emitter,
+                    )
+                    .await
                 {
                     send_dispatch_message(
                         &db_conn,
@@ -180,6 +212,7 @@ pub fn spawn_command_dispatcher(
                 }
             }
         }
+        settling.shutdown().await;
     })
 }
 
@@ -410,16 +443,16 @@ async fn dispatch_command(
         ),
         "approve" => {
             let always = args.eq_ignore_ascii_case("always");
-            DispatchResponse::current(
-                session_commands::handle_permission_response(
+            DispatchResponse::permission(
+                session_commands::submit_permission_response(
                     true, always, db, channel_id, sender_id, target, conn_mgr, bridge, lang,
                 )
                 .await,
                 target,
             )
         }
-        "deny" => DispatchResponse::current(
-            session_commands::handle_permission_response(
+        "deny" => DispatchResponse::permission(
+            session_commands::submit_permission_response(
                 false, false, db, channel_id, sender_id, target, conn_mgr, bridge, lang,
             )
             .await,
@@ -439,6 +472,10 @@ struct DispatchResponse {
     target: ChannelMessageTarget,
     extra_messages: Vec<(DispatchMessage, ChannelMessageTarget)>,
     post_action: Option<session_commands::CommandPostAction>,
+    /// A `/approve` or `/deny` answer handed to its connection: the reply,
+    /// to `target`, comes once the connection settles it, from a task of its
+    /// own (`spawn_command_dispatcher`).
+    settlement: Option<session_commands::SubmittedPermissionResponse>,
 }
 
 impl DispatchResponse {
@@ -448,6 +485,23 @@ impl DispatchResponse {
             target: target.clone(),
             extra_messages: Vec::new(),
             post_action: None,
+            settlement: None,
+        }
+    }
+
+    /// `/approve` and `/deny`: the reply now, or once the answer settles.
+    fn permission(
+        step: session_commands::PermissionResponseStep,
+        target: &ChannelMessageTarget,
+    ) -> Self {
+        match step {
+            session_commands::PermissionResponseStep::Replied(message) => {
+                Self::current(message, target)
+            }
+            session_commands::PermissionResponseStep::Submitted(submitted) => Self {
+                settlement: Some(submitted),
+                ..Self::none(target)
+            },
         }
     }
 
@@ -467,6 +521,7 @@ impl DispatchResponse {
             target: target.clone(),
             extra_messages: Vec::new(),
             post_action: None,
+            settlement: None,
         }
     }
 
@@ -476,6 +531,7 @@ impl DispatchResponse {
             target: target.clone(),
             extra_messages: Vec::new(),
             post_action: None,
+            settlement: None,
         }
     }
 }
@@ -492,6 +548,7 @@ fn task_response(result: session_commands::CommandMessageResult) -> DispatchResp
             .map(|(message, target)| (DispatchMessage::Rich(message), target))
             .collect(),
         post_action: result.post_action,
+        settlement: None,
     }
 }
 

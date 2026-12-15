@@ -876,7 +876,7 @@ fn parse_acp_event(payload: &AcpEvent, lang: Lang) -> Option<(String, RichMessag
             "permission_request".to_string(),
             message_formatter::format_permission_request(tool_call, lang),
         )),
-        AcpEvent::UserPromptSent { text_preview } => Some((
+        AcpEvent::UserPromptSent { text_preview, .. } => Some((
             "user_prompt_sent".to_string(),
             message_formatter::format_user_prompt_sent(text_preview, lang),
         )),
@@ -1033,6 +1033,7 @@ mod permission_push_tests {
             seq: 1,
             connection_id: connection_id.into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -1062,6 +1063,7 @@ mod permission_push_tests {
             connection_id: connection_id.into(),
             payload: AcpEvent::UserPromptSent {
                 text_preview: text.into(),
+                origin: None,
             },
         }
     }
@@ -1314,6 +1316,7 @@ mod permission_push_tests {
             seq: 1,
             connection_id: "c".into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -1362,6 +1365,7 @@ mod permission_push_tests {
             seq: 1,
             connection_id: "c".into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
