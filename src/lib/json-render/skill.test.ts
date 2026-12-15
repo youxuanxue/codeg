@@ -9,7 +9,7 @@ import {
 } from "./skill"
 
 // The copy the backend compiles in (`include_str!` in
-// `src-tauri/src/commands/generative_ui.rs`) and installs for agents.
+// `src-tauri/crates/codeg-harness/src/commands/generative_ui.rs`) and installs for agents.
 const COMMITTED = resolve(process.cwd(), "src-tauri/genui/ui-render/SKILL.md")
 // An assistant's guide (`include_str!` in
 // `src-tauri/src/personal_agent/workdir.rs`).
