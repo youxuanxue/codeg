@@ -3834,6 +3834,9 @@
       },
       "permissionDialog": {
         "subtitle": "L'agent demande une autorisation pour continuer ce tour.",
+        "geminiUntrustedArgs": "Gemini a détecté des arguments qui correspondent à du contenu non fiable. Une confirmation est nécessaire même en mode YOLO.",
+        "geminiModifiedBuild": "Des fichiers de compilation ont été modifiés. Gemini demande confirmation avant de compiler ou de lancer les tests.",
+        "geminiSessionScope": "L’autorisation de session ne couvre pas les nouveaux arguments non fiables.",
         "networkRequest": "Requête réseau hors du bac à sable",
         "networkQuestion": "Autoriser cette connexion ?",
         "networkHost": "Hôte",

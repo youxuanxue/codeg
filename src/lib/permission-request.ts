@@ -46,6 +46,8 @@ export interface ParsedPermissionToolCall {
    * approval. Null for every agent that sends no such block.
    */
   reason: string | null
+  /** Gemini's native Shell warnings, propagated by the launch loader. */
+  geminiShell: { untrustedArgs: boolean; modifiedBuildFiles: boolean } | null
   /**
    * `_meta.permission.defaultToNo` (claude-agent-acp ≥0.77.0, from the CLI's
    * SDK 0.3.268+ hint): this ask "must not be approvable by a stray
@@ -882,6 +884,13 @@ export function parsePermissionToolCall(
   // ToolCallUpdate serialization (serde renames `meta` → `_meta`), unlike tool
   // parts whose event field is plain `meta`.
   const metaObj = asObject(pickValue(toolCallObj, ["_meta"]))
+  const shell = asObject(metaObj?.codegGeminiShell)
+  const untrustedArgs = shell?.untrustedArgs === true
+  const modifiedBuildFiles = shell?.modifiedBuildFiles === true
+  const geminiShell =
+    normalizedKind === "bash" && (untrustedArgs || modifiedBuildFiles)
+      ? { untrustedArgs, modifiedBuildFiles }
+      : null
 
   // `_meta.claudeCode.title` (claude-agent-acp ≥0.63), else `_meta.permission
   // .title` — the backend hoists the latter off the REQUEST for codex-acp
@@ -943,6 +952,7 @@ export function parsePermissionToolCall(
     title,
     description,
     reason,
+    geminiShell,
     defaultToNo,
     networkHost,
     normalizedKind,

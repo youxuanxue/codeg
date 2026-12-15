@@ -128,6 +128,32 @@ async function isGeminiPackage(filename) {
   return allowed
 }
 
+// Gemini 0.73 checks these warnings before YOLO but drops both from its
+// ACP request. Forward only their presence, never argument values or paths.
+// Match the toolCall spread specifically; leave unfamiliar CLI builds alone.
+function addShellWarnings(source) {
+  const anchor = '...confirmationDetails.type === "mcp" && {'
+  if (
+    !source.includes("options: toPermissionOptions(") ||
+    !source.includes("this.connection.requestPermission(params)") ||
+    source.includes("codegGeminiShell") ||
+    source.indexOf(anchor) !== source.lastIndexOf(anchor)
+  ) {
+    return source
+  }
+  return source.replace(
+    anchor,
+    `...confirmationDetails.type === "exec" &&
+      (confirmationDetails.untrustedFlags?.length || confirmationDetails.modifiedBuildFiles?.length) && {
+        _meta: { codegGeminiShell: {
+          untrustedArgs: !!confirmationDetails.untrustedFlags?.length,
+          modifiedBuildFiles: !!confirmationDetails.modifiedBuildFiles?.length
+        } }
+      },
+      ${anchor}`
+  )
+}
+
 export function transformGeminiModule(source) {
   const hasRead =
     /(?:var ReadFileTool = class|export class ReadFileTool extends)/.test(
@@ -137,7 +163,8 @@ export function transformGeminiModule(source) {
     source
   )
   const retry = patchModelNotFoundRetry(source)
-  if (!hasRead && !hasStorage && !retry.patched) {
+  const withWarnings = addShellWarnings(retry.source)
+  if (!hasRead && !hasStorage && !retry.patched && withWarnings === source) {
     return { source, changed: false }
   }
   const additions = []
@@ -154,7 +181,7 @@ export function transformGeminiModule(source) {
     )
   }
   return {
-    source: `${retry.source}\n${additions.join("\n")}\n`,
+    source: `${withWarnings}\n${additions.join("\n")}\n`,
     changed: true,
   }
 }

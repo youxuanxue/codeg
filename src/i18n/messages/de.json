@@ -3834,6 +3834,9 @@
       },
       "permissionDialog": {
         "subtitle": "Agent fordert Berechtigung an, um diesen Zug fortzusetzen.",
+        "geminiUntrustedArgs": "Gemini hat Befehlsargumente erkannt, die mit nicht vertrauenswürdigen Inhalten übereinstimmen. Auch im YOLO-Modus ist eine Bestätigung nötig.",
+        "geminiModifiedBuild": "Build-Dateien wurden geändert. Gemini bittet vor dem Build oder Test um Bestätigung.",
+        "geminiSessionScope": "Die Freigabe für diese Sitzung gilt nicht für neue, nicht vertrauenswürdige Argumente.",
         "networkRequest": "Netzwerkanfrage außerhalb der Sandbox",
         "networkQuestion": "Diese Verbindung zulassen?",
         "networkHost": "Host",

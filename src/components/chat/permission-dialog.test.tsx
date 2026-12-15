@@ -31,6 +31,97 @@ const baseOptions = [
 ]
 
 describe("PermissionDialog", () => {
+  const labels = enMessages.Folder.chat.permissionDialog
+  const geminiPermission = {
+    request_id: "gemini-shell",
+    tool_call: {
+      title: "python3 script.py",
+      kind: "execute",
+      _meta: { codegGeminiShell: { untrustedArgs: true } },
+    },
+    options: [
+      {
+        option_id: "proceed_always",
+        name: "Allow for this session",
+        kind: "allow_always",
+      },
+      ...baseOptions,
+    ],
+  }
+
+  it("explains Gemini's extra shell check without answering it", () => {
+    const onRespond = vi.fn()
+    renderWithIntl(
+      <PermissionDialog
+        agentType="gemini"
+        permission={geminiPermission}
+        onRespond={onRespond}
+      />
+    )
+    expect(screen.getByText(/even in YOLO mode/)).toHaveTextContent(
+      labels.geminiSessionScope
+    )
+    expect(screen.queryByText(labels.subtitle)).not.toBeInTheDocument()
+    expect(screen.getByText(labels.command)).toBeInTheDocument()
+    expect(onRespond).not.toHaveBeenCalled()
+    fireEvent.click(
+      screen.getByRole("button", { name: "Allow for this session" })
+    )
+    expect(onRespond).toHaveBeenCalledWith("gemini-shell", "proceed_always")
+  })
+
+  it("shows both Gemini warnings but no session hint without a session grant", () => {
+    renderWithIntl(
+      <PermissionDialog
+        agentType="gemini"
+        onRespond={vi.fn()}
+        permission={{
+          ...geminiPermission,
+          options: baseOptions,
+          tool_call: {
+            ...geminiPermission.tool_call,
+            _meta: {
+              codegGeminiShell: {
+                untrustedArgs: true,
+                modifiedBuildFiles: true,
+              },
+            },
+          },
+        }}
+      />
+    )
+    expect(screen.getByText(/even in YOLO mode/)).toHaveTextContent(
+      labels.geminiModifiedBuild
+    )
+    expect(document.body).not.toHaveTextContent(labels.geminiSessionScope)
+  })
+
+  it.each([
+    ["codex", "execute", true],
+    ["gemini", "edit", true],
+    ["gemini", "execute", "true"],
+    ["gemini", "execute", undefined],
+  ] as const)(
+    "doesn't infer a warning from %s / %s / %s",
+    (agentType, kind, untrustedArgs) => {
+      renderWithIntl(
+        <PermissionDialog
+          agentType={agentType}
+          onRespond={vi.fn()}
+          permission={{
+            ...geminiPermission,
+            tool_call: {
+              ...geminiPermission.tool_call,
+              kind,
+              _meta: { codegGeminiShell: { untrustedArgs } },
+            },
+          }}
+        />
+      )
+      expect(screen.getByText(labels.subtitle)).toBeInTheDocument()
+    }
+  )
+
   // `deepseek-acp` hardcodes its approval buttons in Simplified Chinese and has
   // no locale switch, so the dialog re-labels them from the option ids.
   it("localises an agent's hardcoded approval labels, keeping the ids it answers with", () => {
