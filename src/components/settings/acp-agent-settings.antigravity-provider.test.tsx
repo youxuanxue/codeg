@@ -17,7 +17,12 @@ import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
-import { acpListAgents, acpUpdateAgentEnv, listModelProviders } from "@/lib/api"
+import {
+  acpListAgents,
+  acpSyncAntigravitySettings,
+  acpUpdateAgentEnv,
+  listModelProviders,
+} from "@/lib/api"
 import type { AcpAgentInfo, ModelProviderInfo } from "@/lib/types"
 
 import { AcpAgentSettings } from "./acp-agent-settings"
@@ -121,6 +126,39 @@ describe("AcpAgentSettings — Antigravity's provider binding across saves", () 
         return 0
       }
     )
+  })
+
+  it("keeps the enterprise switch warning through the post-save refresh", async () => {
+    const env = {
+      AGY_AUTH_METHOD: "oauth-business",
+      GOOGLE_CLOUD_PROJECT: "enterprise",
+      GOOGLE_CLOUD_LOCATION: "us-central1",
+    }
+    stored = {
+      ...stored,
+      env,
+      model_provider_id: null,
+      model_provider_protocol: null,
+      model_provider_model: null,
+    }
+    const reason = "This agy does not advertise oauth-business."
+    vi.mocked(acpSyncAntigravitySettings).mockResolvedValueOnce({
+      status: "skipped",
+      reason,
+      path: "/home/u/.gemini/antigravity-cli/settings.json",
+    })
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <AcpAgentSettings />
+      </NextIntlClientProvider>
+    )
+    const m = enMessages.AcpAgentSettings.antigravity
+    const project = await screen.findByLabelText(m.gcpProjectLabel)
+    fireEvent.click(screen.getByRole("button", { name: m.save }))
+    await waitFor(() => expect(acpListAgents).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText(reason)).toBeInTheDocument()
+    expect(project).toBeInTheDocument()
+    expect(stored.env).toMatchObject(env)
   })
 
   it("keeps the format and the levels the panel saved when the agent is toggled", async () => {

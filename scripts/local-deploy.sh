@@ -151,7 +151,7 @@ cmd_install() {
     && with_registry_fallback npx -y "$pnpm" build)
   (cd "$REPO/src-tauri" \
     && cargo build --release --no-default-features --features server-bin --bin codeg-server \
-    && cargo build --release --no-default-features --features mcp-bin --bin codeg-mcp)
+    && cargo build --release -p codeg-mcp)
 
   mkdir -p "$BIN" "$WEB" "$DATA/logs" "$(dirname "$PLIST")"
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true

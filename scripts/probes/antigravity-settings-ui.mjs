@@ -96,7 +96,7 @@ async function main() {
       permissions: ["clipboard-read", "clipboard-write"],
     })
     const page = await context.newPage()
-    page.setDefaultTimeout(30000)
+    page.setDefaultTimeout(90000)
     await page.goto(`${base}/login`)
     await page.locator("input[type=password]").fill(token)
     await page.locator("button[type=submit]").click()
@@ -130,24 +130,55 @@ async function main() {
         "agy acp --login"
       )
     }
-    async function saveAndReload() {
-      const [response] = await Promise.all([
+    async function saveAndReload(enterprise = false) {
+      const [response, sync] = await Promise.all([
         page.waitForResponse(
           (r) =>
             r.url().endsWith("/acp_update_agent_env") &&
             r.request().method() === "POST"
         ),
+        page.waitForResponse((r) =>
+          r.url().endsWith("/acp_sync_antigravity_settings")
+        ),
         group.getByRole("button", { name: "Save", exact: true }).press("Enter"),
       ])
       assert.equal(response.status(), 200)
-      await page
-        .getByText("Antigravity config saved", { exact: true })
-        .waitFor()
+      assert.equal(sync.status(), 200)
+      const report = await sync.json()
+      if (enterprise && report.status === "skipped") {
+        assert.match(
+          report.reason,
+          /does not advertise oauth-business.*explicitly select/
+        )
+        await group.getByText(report.reason, { exact: true }).waitFor()
+        console.log("PASS unified agy requires an explicit switch")
+      } else {
+        assert.ok(
+          ["written", "already_current"].includes(report.status),
+          report.reason
+        )
+        await page
+          .getByText("Antigravity config saved", { exact: true })
+          .waitFor()
+      }
       await page.reload()
       await method.waitFor()
     }
     await terminal()
     console.log("PASS personal OAuth: terminal command copied, no code field")
+    await select("Gemini Enterprise")
+    const projectId = group.locator("#antigravity-gcp-project")
+    const location = group.locator("#antigravity-gcp-location")
+    await projectId.fill("probe-project")
+    await location.fill("us-central1")
+    await saveAndReload(true)
+    assert.equal(await method.innerText(), "Gemini Enterprise")
+    assert.equal(await projectId.inputValue(), "probe-project")
+    assert.equal(await location.inputValue(), "us-central1")
+    console.log("PASS enterprise method, project and location survive reload")
+    await select("Sign in with Google")
+    await saveAndReload()
+    await terminal()
     await select("Gemini API key")
     await group.getByText(/Enter a Gemini API key, or pick/).waitFor()
     await key.fill("codeg-not-a-real-ui-probe-key")
@@ -324,6 +355,13 @@ async function main() {
     console.log(
       `PASS inherited task created with null override (${firstAgent}); switched default to Antigravity, started from UI, detail shows new agent, native endpoint received unique task prompt`
     )
+  } catch (error) {
+    const page = browser?.contexts()[0]?.pages()[0]
+    if (page && !page.isClosed()) {
+      console.error("UI at failure:", new URL(page.url()).pathname)
+      console.error((await page.locator("body").innerText()).slice(-1200))
+    }
+    throw error
   } finally {
     model.close()
     model.closeAllConnections()

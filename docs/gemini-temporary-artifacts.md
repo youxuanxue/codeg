@@ -46,10 +46,9 @@ bundle 上离线验证原生 Config、Storage、ReadFileTool 的 PNG 完整读�
 此入口依赖上游类声明形态；升级 Gemini 时须运行原生探针，声明改名可能使转换不再命中。
 
 ```sh
-node --test src-tauri/src/acp/gemini_compat/artifacts.test.mjs \
-  src-tauri/src/acp/gemini_compat/retry-fallback.test.mjs
-cd src-tauri
-cargo test --no-default-features --features server-bin --lib gemini
+node --test src-tauri/crates/codeg-acp/src/acp/gemini_compat/*.test.mjs
+cargo test --manifest-path src-tauri/Cargo.toml -p codeg-acp -p codeg-history \
+  --features codeg-acp/test-utils,codeg-history/test-utils --lib -- gemini agent_mentions
 ```
 
 原生探针不调用模型、不需要 API key，并使用隔离的临时 home。参数为官方
@@ -57,8 +56,8 @@ core 模块文件（新版 CLI 通常为 `bundle/chunk-*.js` 中导出 Config �
 ReadFileTool 的文件）：
 
 ```sh
-node --import ./src-tauri/src/acp/gemini_compat/register.mjs \
-  ./src-tauri/src/acp/gemini_compat/native-probe.mjs /absolute/path/to/core.js
+node --import ./src-tauri/crates/codeg-acp/src/acp/gemini_compat/register.mjs \
+  ./src-tauri/crates/codeg-acp/src/acp/gemini_compat/native-probe.mjs /absolute/path/to/core.js
 ```
 
 兼容器只对重新启动的 Gemini 进程生效，已运行的 CLI 需要重启。
