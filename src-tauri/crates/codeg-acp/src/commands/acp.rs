@@ -244,6 +244,20 @@ pub fn resolve_system_agent_binary_for(agent_type: AgentType, cmd: &str) -> Opti
     resolve_system_agent_binary_for_in(agent_type, cmd, &home_dir_or_default())
 }
 
+pub(crate) fn resolve_cursor_user_binary(home: &Path) -> Option<PathBuf> {
+    let versions = home.join(".local/share/cursor-agent/versions");
+    let mut candidates = fs::read_dir(versions)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path().join("cursor-agent");
+            path.is_file().then_some(path)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| b.cmp(a));
+    candidates.into_iter().next()
+}
+
 /// [`resolve_system_agent_binary_for`] with the home directory handed in, so the
 /// installer-directory half is testable without touching the process
 /// environment.
@@ -259,6 +273,11 @@ fn resolve_system_agent_binary_for_in(
     } else {
         cmd
     };
+    if agent_type == AgentType::Cursor {
+        if let Some(path) = resolve_cursor_user_binary(home) {
+            return Some(path);
+        }
+    }
     resolve_system_agent_binary(cmd)
         .or_else(|| resolve_system_agent_installer_binary(agent_type, cmd, home))
 }
@@ -11992,7 +12011,7 @@ fn resolve_cursor_binary() -> Option<PathBuf> {
     {
         return Some(path);
     }
-    resolve_system_agent_binary("cursor-agent")
+    resolve_system_agent_binary_for(AgentType::Cursor, "cursor-agent")
 }
 
 /// The Cursor agent's effective probe env: the saved env (env_json) with the
@@ -25806,6 +25825,29 @@ model = "gpt"
         assert_eq!(
             resolve_system_agent_binary_for_in(AgentType::Antigravity, "antigravity", home.path()),
             existing_agy.or(Some(installed_cli))
+        );
+    }
+
+    #[test]
+    fn cursor_user_binary_picks_latest_version_and_wins_in_system_lookup() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(resolve_cursor_user_binary(home.path()), None);
+
+        let older = home
+            .path()
+            .join(".local/share/cursor-agent/versions/2026.11.01/cursor-agent");
+        let newer = home
+            .path()
+            .join(".local/share/cursor-agent/versions/2026.12.15/cursor-agent");
+        std::fs::create_dir_all(older.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(newer.parent().unwrap()).unwrap();
+        std::fs::write(&older, "old").unwrap();
+        std::fs::write(&newer, "new").unwrap();
+
+        assert_eq!(resolve_cursor_user_binary(home.path()), Some(newer.clone()));
+        assert_eq!(
+            resolve_system_agent_binary_for_in(AgentType::Cursor, "cursor-agent", home.path()),
+            Some(newer)
         );
     }
 
