@@ -339,7 +339,7 @@ jobs:
         run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update -o Dir::Etc::sourcelist="sources.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" || sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-unsafe-io" \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev
@@ -401,19 +401,19 @@ jobs:
       matrix:
         include:
           - cell: lower
-            cargo_cmd: "test -p codeg-core -p codeg-acp --no-default-features --lib --features codeg-acp/test-utils"
+            cargo_cmd: "test -p codeg-core -p codeg-acp --lib --features codeg-acp/test-utils"
             incr_path: |
               src-tauri/target/debug/incremental/codeg_core-*
               src-tauri/target/debug/incremental/codeg_acp-*
             save_cache: "false"
           - cell: mid
-            cargo_cmd: "test -p codeg-work -p codeg-harness --no-default-features --lib --features codeg-work/test-utils,codeg-harness/test-utils"
+            cargo_cmd: "test -p codeg-work -p codeg-harness --lib --features codeg-work/test-utils,codeg-harness/test-utils"
             incr_path: |
               src-tauri/target/debug/incremental/codeg_work-*
               src-tauri/target/debug/incremental/codeg_harness-*
             save_cache: "false"
           - cell: pa
-            cargo_cmd: "test -p codeg-personal-agent --no-default-features --lib --features codeg-personal-agent/test-utils"
+            cargo_cmd: "test -p codeg-personal-agent --lib --features codeg-personal-agent/test-utils"
             incr_path: src-tauri/target/debug/incremental/codeg_personal_agent-*
             save_cache: "false"
           - cell: root
@@ -541,7 +541,7 @@ jobs:
         run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update -o Dir::Etc::sourcelist="sources.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" || sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-unsafe-io" \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev
