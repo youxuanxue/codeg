@@ -74,6 +74,7 @@ render_plist "/h/a&b/bin" "/h/data" "/h/web" 0.0.0.0 3080 "" "/h" "/h/bin:/usr/b
 grep -q '/h/a&amp;b/bin' "$tmp/a.plist" || fail "escape"
 grep -q 'proxy' "$tmp/a.plist" && fail "proxy keys without proxy"
 grep -q '<key>PATH</key><string>/h/bin:/usr/bin</string>' "$tmp/a.plist" || fail "PATH"
+grep -q '<key>CODEG_ACP_TMP_ISOLATION</key><string>0</string>' "$tmp/a.plist" || fail "CODEG_ACP_TMP_ISOLATION"
 grep -q '/Users/' "$tmp/a.plist" && fail "hardcoded home"
 render_plist /b /d /w 127.0.0.1 1 "http://127.0.0.1:7890" /h /usr/bin >"$tmp/b.plist"
 grep -q '<key>https_proxy</key><string>http://127.0.0.1:7890</string>' "$tmp/b.plist" \

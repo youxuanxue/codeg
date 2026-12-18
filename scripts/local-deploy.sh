@@ -68,6 +68,9 @@ render_plist() {
     <key>CODEG_PORT</key><string>$port</string>
     <key>CODEG_DATA_DIR</key><string>$data</string>
     <key>CODEG_STATIC_DIR</key><string>$web</string>
+    <!-- macOS LaunchServices (open) forwards TMPDIR, so a GUI app launched
+         from an agent session would outlive a per-launch scratch dir. -->
+    <key>CODEG_ACP_TMP_ISOLATION</key><string>0</string>
 EOF
   if [ -n "$6" ]; then
     cat <<EOF
