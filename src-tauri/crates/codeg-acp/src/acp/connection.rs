@@ -53491,7 +53491,7 @@ mod tests {
         for key in ["NO_PROXY", "no_proxy"] {
             let value = merged_value(&merged, key).unwrap_or_default();
             assert!(
-                value.starts_with("localhost,127.0.0.1,::1,[::1]") || value == "*",
+                value.starts_with("localhost,127.0.0.1,::1") || value == "*",
                 "{key}: {value:?}"
             );
         }

@@ -30,10 +30,8 @@ const NO_PROXY_ENV_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 /// dials ITS OWN loopback, and the agent dies in `session/new` ("OpenCode
 /// service failure", "Failed to connect to WebSocket").
 ///
-/// IPv6 needs both spellings: curl and reqwest match a bare `::1`, while Bun,
-/// Node's env proxy and Python's `urllib` compare the URL's bracketed host and
-/// only match `[::1]`.
-const LOOPBACK_NO_PROXY: [&str; 4] = ["localhost", "127.0.0.1", "::1", "[::1]"];
+/// Export the bare IPv6 loopback so HTTPX can parse the bypass list.
+const LOOPBACK_NO_PROXY: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
 /// Canonicalize a user-entered proxy address into a URL that carries an
 /// explicit scheme.
@@ -130,7 +128,7 @@ pub fn proxy_env_value(
 /// entry that matches nothing. Blanks drop out, and a repeat — hosts are
 /// case-insensitive — keeps its first spelling.
 ///
-/// Entries themselves are kept as written. `*.example.com` in particular is
+/// Only the standalone loopback alias `[::1]` becomes `::1`. `*.example.com` is
 /// not respelled `.example.com`, even though curl, Python, Bun and reqwest
 /// skip the star form: they read the dot form as `example.com` itself too, so
 /// the rewrite would send the one host the star form leaves out around the
@@ -138,6 +136,7 @@ pub fn proxy_env_value(
 fn no_proxy_entries(raw: &str) -> Vec<&str> {
     let mut entries: Vec<&str> = Vec::new();
     for entry in raw.split(is_no_proxy_separator) {
+        let entry = if entry == "[::1]" { "::1" } else { entry };
         if !entry.is_empty() && !entries.iter().any(|seen| seen.eq_ignore_ascii_case(entry)) {
             entries.push(entry);
         }
@@ -379,7 +378,7 @@ mod tests {
 
     use super::add_no_proxy_to_launch_env;
 
-    const LOOPBACK: &str = "localhost,127.0.0.1,::1,[::1]";
+    const LOOPBACK: &str = "localhost,127.0.0.1,::1";
 
     fn launch_env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -429,6 +428,21 @@ mod tests {
             no_proxy_pair(&merged),
             (Some(expected.as_str()), Some(expected.as_str()))
         );
+    }
+
+    #[test]
+    fn bracketed_loopback_is_normalized_before_deduplication() {
+        assert_eq!(
+            super::canonical_no_proxy("[::1],corp.example,::1,[::1]").as_deref(),
+            Some("::1,corp.example")
+        );
+        let mut merged = launch_env(&[
+            ("HTTPS_PROXY", "http://proxy.example:3128"),
+            ("no_proxy", "[::1],agent.example"),
+        ]);
+        add_no_proxy_to_launch_env(&mut merged, &inherited("::1,[::1],corp.example"));
+        let expected = Some("localhost,127.0.0.1,::1,corp.example,agent.example");
+        assert_eq!(no_proxy_pair(&merged), (expected, expected));
     }
 
     /// Both inherited spellings count, even when an external environment set
