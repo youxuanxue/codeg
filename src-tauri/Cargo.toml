@@ -94,6 +94,9 @@ zstd = { version = "0.13" }
 # root package declares them; members mark optional ones `optional = true`.
 axum = { version = "0.8", features = ["ws", "multipart"] }
 axum-test = { version = "17", features = ["ws"] }
+aes-gcm = { version = "0.10", features = ["stream"] }
+async_zip = { version = "0.0.18", features = ["tokio", "deflate"] }
+tower-http = { version = "0.6", features = ["fs", "cors", "compression-gzip", "compression-br"] }
 boon = { version = "0.6" }
 bzip2 = { version = "0.5" }
 chrono-tz = { version = "0.10" }

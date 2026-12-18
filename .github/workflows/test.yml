@@ -60,8 +60,8 @@ jobs:
               - 'scripts/local-deploy.sh'
               - 'scripts/local-deploy_test.sh'
 
-  frontend-lint:
-    name: Frontend lint + browser-agent
+  frontend-checks:
+    name: Frontend lint + typecheck
     runs-on: ubuntu-22.04
     needs: [changes]
     if: needs.changes.outputs.frontend == 'true'
@@ -87,6 +87,14 @@ jobs:
           restore-keys: |
             eslint-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'eslint.config.mjs') }}-
 
+      - name: Restore TypeScript incremental cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/tsconfig.build.tsbuildinfo
+          key: tsc-build-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'tsconfig.build.json') }}-${{ github.sha }}
+          restore-keys: |
+            tsc-build-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'tsconfig.build.json') }}-
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -98,36 +106,6 @@ jobs:
 
       - name: Browser agent typecheck
         run: pnpm browser:agent:types
-
-  frontend-typecheck:
-    name: Frontend typecheck
-    runs-on: ubuntu-22.04
-    needs: [changes]
-    if: needs.changes.outputs.frontend == 'true'
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          run_install: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: "pnpm"
-
-      - name: Restore TypeScript incremental cache
-        uses: actions/cache@v4
-        with:
-          path: .cache/tsconfig.build.tsbuildinfo
-          key: tsc-build-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'tsconfig.build.json') }}-${{ github.sha }}
-          restore-keys: |
-            tsc-build-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'tsconfig.build.json') }}-
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
 
       - name: Generate Next.js route types and typecheck
         env:
@@ -200,7 +178,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Unit tests (vitest shard ${{ matrix.shard }}/5)
-        run: pnpm test -- --shard=${{ matrix.shard }}/5
+        run: pnpm exec vitest run --shard=${{ matrix.shard }}/5
 
   frontend:
     name: Frontend (lint + vitest + build)
@@ -208,8 +186,7 @@ jobs:
     if: always()
     needs:
       - changes
-      - frontend-lint
-      - frontend-typecheck
+      - frontend-checks
       - frontend-build
       - frontend-vitest
     steps:
@@ -412,8 +389,11 @@ jobs:
           - cell: root
             cargo_cmd: "test -p codeg --no-default-features --features codeg/server-bin --lib"
             save_cache: "true"
-          - cell: clippy
-            cargo_cmd: "clippy -p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --no-default-features --features codeg/server-bin --lib --bins -- -D warnings"
+          - cell: clippy-mid
+            cargo_cmd: "clippy -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --no-default-features --lib -- -D warnings"
+            save_cache: "false"
+          - cell: clippy-root
+            cargo_cmd: "clippy -p codeg --no-default-features --features codeg/server-bin --lib --bins -- -D warnings"
             save_cache: "false"
     steps:
       - uses: actions/checkout@v4
@@ -455,7 +435,7 @@ jobs:
         run: rm -rf src-tauri/.cargo
 
       - name: Install mold linker
-        if: matrix.cell != 'clippy'
+        if: "!startsWith(matrix.cell, 'clippy')"
         uses: rui314/setup-mold@v1
 
       - name: cargo ${{ matrix.cell }}
@@ -478,48 +458,45 @@ jobs:
         run: |
           python3 -c 'import json, os, sys; needs = json.loads(os.environ["NEEDS_JSON"]); bad = {k: v.get("result") for k, v in needs.items() if v.get("result") not in ("success", "skipped")}; print("Upstream:", {k: v.get("result") for k, v in needs.items()}); sys.exit(1 if bad else 0)'
 
-  rust-desktop-clippy-cells:
-    name: Rust desktop clippy (${{ matrix.cell }})
+  rust-desktop-clippy:
+    name: Rust desktop clippy on ubuntu-22.04
     runs-on: ubuntu-22.04
+    if: always()
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - cell: mid
-            clippy_args: "-p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --all-targets --features codeg-work/tauri-runtime,codeg-harness/tauri-runtime,codeg-personal-agent/tauri-runtime,codeg-work/test-utils,codeg-harness/test-utils,codeg-personal-agent/test-utils"
-            save_cache: "false"
-          - cell: root
-            clippy_args: "-p codeg --all-targets --features codeg/test-utils"
-            save_cache: "true"
     steps:
+      - name: Check path filter status
+        if: needs.changes.result != 'success'
+        run: exit 1
+
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.rust == 'true'
 
       - name: Install Rust
+        if: needs.changes.outputs.rust == 'true'
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: clippy
 
       - name: Stamp main cache fingerprint
-        if: github.ref == 'refs/heads/main'
+        if: needs.changes.outputs.rust == 'true' && github.ref == 'refs/heads/main'
         run: |
           mkdir -p src-tauri/.cargo
           printf '# main-sha: %s\n' "${{ github.sha }}" > src-tauri/.cargo/config.toml
 
       - name: Rust cache
+        if: needs.changes.outputs.rust == 'true'
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
           shared-key: clippy-ubuntu-22.04-desktop
           cache-workspace-crates: "true"
-          save-if: ${{ matrix.save_cache }}
 
       - name: Clean temporary cargo config
-        if: github.ref == 'refs/heads/main'
+        if: needs.changes.outputs.rust == 'true' && github.ref == 'refs/heads/main'
         run: rm -rf src-tauri/.cargo
 
       - name: Install Linux desktop dependencies
+        if: needs.changes.outputs.rust == 'true'
         run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update
@@ -529,28 +506,15 @@ jobs:
             librsvg2-dev
 
       - name: Prepare Tauri frontendDist placeholder
-        if: matrix.cell == 'root'
+        if: needs.changes.outputs.rust == 'true'
         run: |
           mkdir -p out
           printf '<!doctype html><html><body></body></html>\n' > out/index.html
 
       - name: cargo clippy
+        if: needs.changes.outputs.rust == 'true'
         working-directory: src-tauri
-        run: cargo clippy ${{ matrix.clippy_args }} -- -D warnings
-
-  rust-desktop-clippy:
-    name: Rust desktop clippy on ubuntu-22.04
-    runs-on: ubuntu-22.04
-    if: always()
-    needs:
-      - changes
-      - rust-desktop-clippy-cells
-    steps:
-      - name: Verify desktop clippy cells
-        env:
-          NEEDS_JSON: ${{ toJson(needs) }}
-        run: |
-          python3 -c 'import json, os, sys; needs = json.loads(os.environ["NEEDS_JSON"]); bad = {k: v.get("result") for k, v in needs.items() if v.get("result") not in ("success", "skipped")}; print("Upstream:", {k: v.get("result") for k, v in needs.items()}); sys.exit(1 if bad else 0)'
+        run: cargo clippy -p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --all-targets --features codeg/test-utils -- -D warnings
 
   local-deploy:
     name: local deploy script

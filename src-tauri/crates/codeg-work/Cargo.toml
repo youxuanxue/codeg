@@ -60,3 +60,6 @@ codeg-protocol = { workspace = true, features = ["test-utils"] }
 codeg-db-schema = { workspace = true, features = ["test-utils"] }
 codeg-history = { workspace = true, features = ["test-utils"] }
 codeg-extension = { workspace = true, features = ["test-utils"] }
+aes-gcm = { workspace = true }
+async_zip = { workspace = true }
+tower-http = { workspace = true }

@@ -75,3 +75,8 @@ codeg-protocol = { workspace = true, features = ["test-utils"] }
 codeg-db-schema = { workspace = true, features = ["test-utils"] }
 codeg-history = { workspace = true, features = ["test-utils"] }
 codeg-extension = { workspace = true, features = ["test-utils"] }
+# Align transitive feature sets (`tower-http`, `async-compression`, `crypto-common`)
+# with the root crate so split CI test cells share cached `.rlib` artifacts.
+aes-gcm = { workspace = true }
+async_zip = { workspace = true }
+tower-http = { workspace = true }
