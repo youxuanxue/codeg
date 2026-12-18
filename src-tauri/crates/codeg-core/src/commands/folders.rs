@@ -2237,7 +2237,12 @@ pub async fn git_new_branch(
 
 fn worktree_helper() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
+    worktree_helper_in(&home)
+}
+
+fn worktree_helper_in(home: &Path) -> Option<PathBuf> {
     [
+        ".cc-switch/skills",
         ".codex/skills",
         ".claude/skills",
         ".agents/skills",
@@ -9167,6 +9172,43 @@ branch refs/heads/main";
         // A bare repo entry carries no branch.
         let entries = parse_worktrees("worktree /repo/bare\nbare\n\n");
         assert_eq!(entries, vec![("/repo/bare".to_string(), None)]);
+    }
+
+    #[test]
+    fn worktree_helper_in_prefers_cc_switch_skills_over_agent_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cc_switch = dir
+            .path()
+            .join(".cc-switch/skills/git-worktree-submodule/scripts/wtree.py");
+        let codex = dir
+            .path()
+            .join(".codex/skills/git-worktree-submodule/scripts/wtree.py");
+        std::fs::create_dir_all(cc_switch.parent().unwrap()).expect("mkdir cc-switch");
+        std::fs::create_dir_all(codex.parent().unwrap()).expect("mkdir codex");
+        std::fs::write(&cc_switch, "#!/usr/bin/env python3\n").expect("write cc-switch");
+        std::fs::write(&codex, "#!/usr/bin/env python3\n").expect("write codex");
+
+        assert_eq!(
+            worktree_helper_in(dir.path()),
+            Some(cc_switch.canonicalize().expect("canonicalize"))
+        );
+    }
+
+    #[test]
+    fn worktree_helper_in_falls_back_to_agent_dirs_when_cc_switch_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(worktree_helper_in(dir.path()), None);
+
+        let claude = dir
+            .path()
+            .join(".claude/skills/git-worktree-submodule/scripts/wtree.py");
+        std::fs::create_dir_all(claude.parent().unwrap()).expect("mkdir claude");
+        std::fs::write(&claude, "#!/usr/bin/env python3\n").expect("write claude");
+
+        assert_eq!(
+            worktree_helper_in(dir.path()),
+            Some(claude.canonicalize().expect("canonicalize"))
+        );
     }
 
     #[tokio::test]
