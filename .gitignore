@@ -40,6 +40,7 @@ public/pdfjs
 coverage/
 *.snap.new
 .vitest-cache/
+.cache/
 
 # macOS signing material. Keep certificates and exported private keys out of git.
 *.cer

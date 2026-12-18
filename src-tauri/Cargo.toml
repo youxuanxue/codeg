@@ -537,5 +537,17 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Argon2id KDF (64 MiB × 3 passes) and bundled SQLite run hundreds of times
+# across the unit test suite. Optimizing only these leaf crates cuts test CPU
+# time dramatically without invalidating cached upstream Rust crates.
+[profile.dev.package.argon2]
+opt-level = 2
+
+[profile.dev.package.blake2]
+opt-level = 2
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
 [profile.dev.package.codeg]
 debug = "line-tables-only"

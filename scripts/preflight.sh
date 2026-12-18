@@ -62,6 +62,7 @@ run_backend() {
   (
     cd "$REPO_ROOT/src-tauri"
     export INSTA_UPDATE=no
+    export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 
     cargo test "${app_pkgs[@]}" --features codeg/test-utils
     cargo clippy "${app_pkgs[@]}" --all-targets --features codeg/test-utils -- -D warnings
