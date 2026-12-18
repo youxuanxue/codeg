@@ -268,6 +268,13 @@ jobs:
           - cell: lower
             cargo_args: "-p codeg-core -p codeg-acp --tests --features codeg-acp/tauri-runtime,codeg-acp/test-utils"
             incr_path: |
+              src-tauri/target/debug/incremental/codeg_base-*
+              src-tauri/target/debug/incremental/codeg_protocol-*
+              src-tauri/target/debug/incremental/codeg_db_schema-*
+              src-tauri/target/debug/incremental/codeg_history-*
+              src-tauri/target/debug/incremental/codeg_extension-*
+              src-tauri/target/debug/incremental/codeg_computer_helper-*
+              src-tauri/target/debug/incremental/codeg_mcp-*
               src-tauri/target/debug/incremental/codeg_core-*
               src-tauri/target/debug/incremental/codeg_acp-*
             save_cache: "false"
@@ -287,7 +294,10 @@ jobs:
             save_cache: "false"
           - cell: root-it
             cargo_args: "-p codeg --test '*' --bins --features codeg/test-utils"
-            incr_path: src-tauri/target/debug/incremental
+            incr_path: |
+              src-tauri/target/debug/incremental/codeg_lib-*
+              src-tauri/target/debug/incremental/codeg-*
+              src-tauri/target/debug/incremental/it_*
             save_cache: "true"
     steps:
       - uses: actions/checkout@v4
@@ -315,22 +325,55 @@ jobs:
           shared-key: test-ubuntu-22.04-desktop
           save-if: ${{ matrix.save_cache }}
 
+      - name: Save/restore shared workspace library incremental cache
+        if: matrix.cell == 'root-it'
+        uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/target/debug/incremental/codeg_base-*
+            src-tauri/target/debug/incremental/codeg_protocol-*
+            src-tauri/target/debug/incremental/codeg_db_schema-*
+            src-tauri/target/debug/incremental/codeg_history-*
+            src-tauri/target/debug/incremental/codeg_extension-*
+            src-tauri/target/debug/incremental/codeg_computer_helper-*
+            src-tauri/target/debug/incremental/codeg_mcp-*
+            src-tauri/target/debug/incremental/codeg_core-*
+            src-tauri/target/debug/incremental/codeg_acp-*
+            src-tauri/target/debug/incremental/codeg_work-*
+            src-tauri/target/debug/incremental/codeg_harness-*
+            src-tauri/target/debug/incremental/codeg_personal_agent-*
+          key: rust-incr-desktop-libs-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          restore-keys: |
+            rust-incr-desktop-libs-${{ hashFiles('src-tauri/Cargo.lock') }}-
+
       - name: Restore shared workspace library incremental cache
-        if: matrix.cell != 'root-it'
+        if: matrix.cell != 'root-it' && matrix.cell != 'lower'
         uses: actions/cache/restore@v4
         with:
-          path: src-tauri/target/debug/incremental
-          key: rust-incr-desktop-shared-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          path: |
+            src-tauri/target/debug/incremental/codeg_base-*
+            src-tauri/target/debug/incremental/codeg_protocol-*
+            src-tauri/target/debug/incremental/codeg_db_schema-*
+            src-tauri/target/debug/incremental/codeg_history-*
+            src-tauri/target/debug/incremental/codeg_extension-*
+            src-tauri/target/debug/incremental/codeg_computer_helper-*
+            src-tauri/target/debug/incremental/codeg_mcp-*
+            src-tauri/target/debug/incremental/codeg_core-*
+            src-tauri/target/debug/incremental/codeg_acp-*
+            src-tauri/target/debug/incremental/codeg_work-*
+            src-tauri/target/debug/incremental/codeg_harness-*
+            src-tauri/target/debug/incremental/codeg_personal_agent-*
+          key: rust-incr-desktop-libs-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
           restore-keys: |
-            rust-incr-desktop-shared-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            rust-incr-desktop-libs-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Restore cell incremental cache
         uses: actions/cache@v4
         with:
           path: ${{ matrix.incr_path }}
-          key: rust-incr-desktop-${{ matrix.cell == 'root-it' && 'shared' || matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          key: rust-incr-desktop-${{ matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
           restore-keys: |
-            rust-incr-desktop-${{ matrix.cell == 'root-it' && 'shared' || matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            rust-incr-desktop-${{ matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Install mold linker
         uses: rui314/setup-mold@v1
@@ -403,6 +446,13 @@ jobs:
           - cell: lower
             cargo_cmd: "test -p codeg-core -p codeg-acp --lib --features codeg-acp/test-utils"
             incr_path: |
+              src-tauri/target/debug/incremental/codeg_base-*
+              src-tauri/target/debug/incremental/codeg_protocol-*
+              src-tauri/target/debug/incremental/codeg_db_schema-*
+              src-tauri/target/debug/incremental/codeg_history-*
+              src-tauri/target/debug/incremental/codeg_extension-*
+              src-tauri/target/debug/incremental/codeg_computer_helper-*
+              src-tauri/target/debug/incremental/codeg_mcp-*
               src-tauri/target/debug/incremental/codeg_core-*
               src-tauri/target/debug/incremental/codeg_acp-*
             save_cache: "false"
@@ -418,7 +468,9 @@ jobs:
             save_cache: "false"
           - cell: root
             cargo_cmd: "test -p codeg --no-default-features --features codeg/server-bin --lib --bins"
-            incr_path: src-tauri/target/debug/incremental
+            incr_path: |
+              src-tauri/target/debug/incremental/codeg_lib-*
+              src-tauri/target/debug/incremental/codeg_server-*
             save_cache: "true"
           - cell: clippy
             cargo_cmd: "clippy -p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --no-default-features --features codeg/server-bin --lib --bins -- -D warnings"
@@ -452,22 +504,55 @@ jobs:
           shared-key: test-ubuntu-22.04-server
           save-if: ${{ matrix.save_cache }}
 
+      - name: Save/restore shared server library incremental cache
+        if: matrix.cell == 'root'
+        uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/target/debug/incremental/codeg_base-*
+            src-tauri/target/debug/incremental/codeg_protocol-*
+            src-tauri/target/debug/incremental/codeg_db_schema-*
+            src-tauri/target/debug/incremental/codeg_history-*
+            src-tauri/target/debug/incremental/codeg_extension-*
+            src-tauri/target/debug/incremental/codeg_computer_helper-*
+            src-tauri/target/debug/incremental/codeg_mcp-*
+            src-tauri/target/debug/incremental/codeg_core-*
+            src-tauri/target/debug/incremental/codeg_acp-*
+            src-tauri/target/debug/incremental/codeg_work-*
+            src-tauri/target/debug/incremental/codeg_harness-*
+            src-tauri/target/debug/incremental/codeg_personal_agent-*
+          key: rust-incr-server-libs-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          restore-keys: |
+            rust-incr-server-libs-${{ hashFiles('src-tauri/Cargo.lock') }}-
+
       - name: Restore shared server library incremental cache
-        if: matrix.cell != 'root' && matrix.cell != 'clippy'
+        if: matrix.cell == 'mid' || matrix.cell == 'pa'
         uses: actions/cache/restore@v4
         with:
-          path: src-tauri/target/debug/incremental
-          key: rust-incr-server-shared-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          path: |
+            src-tauri/target/debug/incremental/codeg_base-*
+            src-tauri/target/debug/incremental/codeg_protocol-*
+            src-tauri/target/debug/incremental/codeg_db_schema-*
+            src-tauri/target/debug/incremental/codeg_history-*
+            src-tauri/target/debug/incremental/codeg_extension-*
+            src-tauri/target/debug/incremental/codeg_computer_helper-*
+            src-tauri/target/debug/incremental/codeg_mcp-*
+            src-tauri/target/debug/incremental/codeg_core-*
+            src-tauri/target/debug/incremental/codeg_acp-*
+            src-tauri/target/debug/incremental/codeg_work-*
+            src-tauri/target/debug/incremental/codeg_harness-*
+            src-tauri/target/debug/incremental/codeg_personal_agent-*
+          key: rust-incr-server-libs-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
           restore-keys: |
-            rust-incr-server-shared-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            rust-incr-server-libs-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Restore cell incremental cache
         uses: actions/cache@v4
         with:
           path: ${{ matrix.incr_path }}
-          key: rust-incr-server-${{ matrix.cell == 'root' && 'shared' || matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          key: rust-incr-server-${{ matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
           restore-keys: |
-            rust-incr-server-${{ matrix.cell == 'root' && 'shared' || matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            rust-incr-server-${{ matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Install mold linker
         if: matrix.cell != 'clippy'
