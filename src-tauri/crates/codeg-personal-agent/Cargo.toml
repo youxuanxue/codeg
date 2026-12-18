@@ -70,6 +70,7 @@ axum-test = { workspace = true }
 futures-lite = { workspace = true }
 getrandom = { workspace = true }
 idna = { workspace = true }
+insta = { workspace = true }
 semver = { workspace = true }
 toml = { workspace = true }
 tokio-tungstenite-compat = { workspace = true }
