@@ -40,20 +40,28 @@ jobs:
               - '.github/workflows/test.yml'
               - 'package.json'
               - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'patches/**'
               - 'next.config.*'
               - 'tsconfig*.json'
               - 'eslint.config.*'
+              - '.prettierrc*'
+              - '.prettierignore'
               - 'vitest.config.*'
               - 'postcss.config.*'
               - 'components.json'
               - 'src/**'
               - 'public/**'
               - 'browser-agent/**'
-              - 'scripts/build-browser-agent.mjs'
-              - 'scripts/ext/gen-extension-types.mjs'
+              - 'scripts/**/*.{js,mjs,cjs,ts}'
             rust:
               - '.github/workflows/test.yml'
               - 'src-tauri/**'
+              - 'codeg-extension/**'
+              - 'install.sh'
+              - 'src/browser-injected/**'
+              - 'src/lib/pi-config.ts'
+              - 'src/i18n/messages/en.json'
               - 'scripts/test-superpowers-skill-layouts.sh'
             local_deploy:
               - '.github/workflows/test.yml'
@@ -178,7 +186,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Unit tests (vitest shard ${{ matrix.shard }}/6)
-        run: pnpm exec vitest run --shard=${{ matrix.shard }}/6
+        run: pnpm exec vitest run --maxWorkers=4 --shard=${{ matrix.shard }}/6
 
   frontend:
     name: Frontend (lint + vitest + build)
@@ -219,26 +227,28 @@ jobs:
           workspaces: "./src-tauri -> target"
           shared-key: test-ubuntu-22.04-crates
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore workspace incremental cache
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/target/debug/incremental
+          key: rust-incr-crates-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/crates/**', 'src-tauri/apps/**', 'src-tauri/Cargo.toml') }}
+          restore-keys: |
+            rust-incr-crates-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Install mold linker
         uses: rui314/setup-mold@v1
 
-      - name: cargo test
+      - name: cargo test + clippy
         working-directory: src-tauri
         env:
           RUST_MIN_STACK: "8388608"
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: sccache
-        run: cargo test --locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --tests --bins --features codeg-history/test-utils,codeg-extension/test-utils
-
-      - name: cargo clippy
-        working-directory: src-tauri
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: sccache
-        run: cargo clippy --locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --all-targets --features codeg-history/test-utils,codeg-extension/test-utils -- -D warnings
+          CARGO_INCREMENTAL: "1"
+        run: |
+          sleep 1
+          touch /tmp/cargo-incr-start
+          cargo test --locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --tests --bins --features codeg-history/test-utils,codeg-extension/test-utils
+          cargo clippy --locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --all-targets --features codeg-history/test-utils,codeg-extension/test-utils -- -D warnings
+          python3 -c 'import glob, os, shutil; mark = os.path.getmtime("/tmp/cargo-incr-start"); [shutil.rmtree(d) for d in glob.glob("target/debug/incremental/*") if os.path.isdir(d) and max([os.path.getmtime(d)] + [os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs]) < mark]'
 
       - name: Workspace crate boundaries and tracing targets
         working-directory: src-tauri
@@ -257,18 +267,27 @@ jobs:
         include:
           - cell: lower
             cargo_args: "-p codeg-core -p codeg-acp --tests --features codeg-acp/tauri-runtime,codeg-acp/test-utils"
+            incr_path: |
+              src-tauri/target/debug/incremental/codeg_core-*
+              src-tauri/target/debug/incremental/codeg_acp-*
             save_cache: "false"
           - cell: mid
             cargo_args: "-p codeg-work -p codeg-harness --tests --features codeg-work/tauri-runtime,codeg-harness/tauri-runtime,codeg-work/test-utils,codeg-harness/test-utils"
+            incr_path: |
+              src-tauri/target/debug/incremental/codeg_work-*
+              src-tauri/target/debug/incremental/codeg_harness-*
             save_cache: "false"
           - cell: pa
             cargo_args: "-p codeg-personal-agent --tests --features codeg-personal-agent/tauri-runtime,codeg-personal-agent/test-utils"
+            incr_path: src-tauri/target/debug/incremental/codeg_personal_agent-*
             save_cache: "false"
           - cell: root-lib
             cargo_args: "-p codeg --lib --features codeg/test-utils"
+            incr_path: src-tauri/target/debug/incremental/codeg_lib-*
             save_cache: "false"
           - cell: root-it
             cargo_args: "-p codeg --test '*' --bins --features codeg/test-utils"
+            incr_path: src-tauri/target/debug/incremental
             save_cache: "true"
     steps:
       - uses: actions/checkout@v4
@@ -296,18 +315,22 @@ jobs:
           shared-key: test-ubuntu-22.04-desktop
           save-if: ${{ matrix.save_cache }}
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore shared workspace library incremental cache
+        if: matrix.cell != 'root-it'
+        uses: actions/cache/restore@v4
+        with:
+          path: src-tauri/target/debug/incremental
+          key: rust-incr-desktop-shared-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          restore-keys: |
+            rust-incr-desktop-shared-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
-      - name: Restore root-lib incremental codegen cache
-        if: matrix.cell == 'root-lib'
+      - name: Restore cell incremental cache
         uses: actions/cache@v4
         with:
-          path: src-tauri/target/debug/incremental/codeg_lib-*
-          key: rust-incr-cgu-desktop-root-lib-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
+          path: ${{ matrix.incr_path }}
+          key: rust-incr-desktop-${{ matrix.cell == 'root-it' && 'shared' || matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
           restore-keys: |
-            rust-incr-cgu-desktop-root-lib-${{ hashFiles('src-tauri/Cargo.lock') }}-
-            rust-incr-desktop-root-lib-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            rust-incr-desktop-${{ matrix.cell == 'root-it' && 'shared' || matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Install mold linker
         uses: rui314/setup-mold@v1
@@ -315,7 +338,7 @@ jobs:
       - name: Install Linux desktop dependencies
         run: |
           sudo rm -f /var/lib/man-db/auto-update
-          sudo apt-get update
+          sudo apt-get update -o Dir::Etc::sourcelist="sources.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" || sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
@@ -328,23 +351,16 @@ jobs:
           mkdir -p out
           printf '<!doctype html><html><body></body></html>\n' > out/index.html
 
-      - name: Warm workspace dependency rlibs from sccache
-        if: matrix.cell == 'root-lib'
-        working-directory: src-tauri
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: sccache
-          CARGO_INCREMENTAL: "0"
-        run: cargo build -p codeg-personal-agent -p codeg-harness -p codeg-mcp --features codeg-personal-agent/tauri-runtime,codeg-harness/tauri-runtime,codeg-personal-agent/test-utils,codeg-harness/test-utils
-
       - name: cargo test
         working-directory: src-tauri
         env:
           RUST_MIN_STACK: "8388608"
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: ${{ matrix.cell == 'root-lib' && '' || 'sccache' }}
-          CARGO_INCREMENTAL: ${{ matrix.cell == 'root-lib' && '1' || '0' }}
-        run: cargo test ${{ matrix.cargo_args }}
+          CARGO_INCREMENTAL: "1"
+        run: |
+          sleep 1
+          touch /tmp/cargo-incr-start
+          cargo test ${{ matrix.cargo_args }}
+          python3 -c 'import glob, os, shutil; mark = os.path.getmtime("/tmp/cargo-incr-start"); [shutil.rmtree(d) for d in glob.glob("target/debug/incremental/*") if os.path.isdir(d) and max([os.path.getmtime(d)] + [os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs]) < mark]'
 
       - name: Web handlers must route through commands/*_core
         if: matrix.cell == 'root-it'
@@ -385,22 +401,28 @@ jobs:
       matrix:
         include:
           - cell: lower
-            cargo_cmd: "test -p codeg-core -p codeg-acp --lib --features codeg-acp/test-utils"
+            cargo_cmd: "test -p codeg-core -p codeg-acp --no-default-features --lib --features codeg-acp/test-utils"
+            incr_path: |
+              src-tauri/target/debug/incremental/codeg_core-*
+              src-tauri/target/debug/incremental/codeg_acp-*
             save_cache: "false"
           - cell: mid
-            cargo_cmd: "test -p codeg-work -p codeg-harness --lib --features codeg-work/test-utils,codeg-harness/test-utils"
+            cargo_cmd: "test -p codeg-work -p codeg-harness --no-default-features --lib --features codeg-work/test-utils,codeg-harness/test-utils"
+            incr_path: |
+              src-tauri/target/debug/incremental/codeg_work-*
+              src-tauri/target/debug/incremental/codeg_harness-*
             save_cache: "false"
           - cell: pa
-            cargo_cmd: "test -p codeg-personal-agent --lib --features codeg-personal-agent/test-utils"
+            cargo_cmd: "test -p codeg-personal-agent --no-default-features --lib --features codeg-personal-agent/test-utils"
+            incr_path: src-tauri/target/debug/incremental/codeg_personal_agent-*
             save_cache: "false"
           - cell: root
-            cargo_cmd: "test -p codeg --no-default-features --features codeg/server-bin --lib"
+            cargo_cmd: "test -p codeg --no-default-features --features codeg/server-bin --lib --bins"
+            incr_path: src-tauri/target/debug/incremental
             save_cache: "true"
-          - cell: clippy-mid
-            cargo_cmd: "clippy -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --no-default-features --lib -- -D warnings"
-            save_cache: "false"
-          - cell: clippy-root
-            cargo_cmd: "clippy -p codeg --no-default-features --features codeg/server-bin --lib --bins -- -D warnings"
+          - cell: clippy
+            cargo_cmd: "clippy -p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --no-default-features --features codeg/server-bin --lib --bins -- -D warnings"
+            incr_path: src-tauri/target/debug/incremental
             save_cache: "false"
     steps:
       - uses: actions/checkout@v4
@@ -430,40 +452,37 @@ jobs:
           shared-key: test-ubuntu-22.04-server
           save-if: ${{ matrix.save_cache }}
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore shared server library incremental cache
+        if: matrix.cell != 'root' && matrix.cell != 'clippy'
+        uses: actions/cache/restore@v4
+        with:
+          path: src-tauri/target/debug/incremental
+          key: rust-incr-server-shared-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          restore-keys: |
+            rust-incr-server-shared-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
-      - name: Restore server root incremental codegen cache
-        if: matrix.cell == 'root'
+      - name: Restore cell incremental cache
         uses: actions/cache@v4
         with:
-          path: src-tauri/target/debug/incremental/codeg_lib-*
-          key: rust-incr-cgu-server-root-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
+          path: ${{ matrix.incr_path }}
+          key: rust-incr-server-${{ matrix.cell == 'root' && 'shared' || matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
           restore-keys: |
-            rust-incr-cgu-server-root-${{ hashFiles('src-tauri/Cargo.lock') }}-
-            rust-incr-server-root-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            rust-incr-server-${{ matrix.cell == 'root' && 'shared' || matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Install mold linker
-        if: "!startsWith(matrix.cell, 'clippy')"
+        if: matrix.cell != 'clippy'
         uses: rui314/setup-mold@v1
-
-      - name: Warm workspace dependency rlibs from sccache
-        if: matrix.cell == 'root'
-        working-directory: src-tauri
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: sccache
-          CARGO_INCREMENTAL: "0"
-        run: cargo build -p codeg-personal-agent -p codeg-harness -p codeg-mcp --features codeg-personal-agent/test-utils,codeg-harness/test-utils
 
       - name: cargo ${{ matrix.cell }}
         working-directory: src-tauri
         env:
           RUST_MIN_STACK: "8388608"
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: ${{ matrix.cell == 'root' && '' || 'sccache' }}
-          CARGO_INCREMENTAL: ${{ matrix.cell == 'root' && '1' || '0' }}
-        run: cargo ${{ matrix.cargo_cmd }}
+          CARGO_INCREMENTAL: "1"
+        run: |
+          sleep 1
+          touch /tmp/cargo-incr-start
+          cargo ${{ matrix.cargo_cmd }}
+          python3 -c 'import glob, os, shutil; mark = os.path.getmtime("/tmp/cargo-incr-start"); [shutil.rmtree(d) for d in glob.glob("target/debug/incremental/*") if os.path.isdir(d) and max([os.path.getmtime(d)] + [os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs]) < mark]'
 
   rust-server:
     name: Rust server on ubuntu-22.04
@@ -509,13 +528,19 @@ jobs:
           shared-key: clippy-ubuntu-22.04-desktop
           save-if: ${{ matrix.save_cache }}
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore desktop clippy incremental cache
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/target/debug/incremental
+          key: rust-incr-clippy-desktop-${{ matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/**/*.rs', 'src-tauri/**/Cargo.toml') }}
+          restore-keys: |
+            rust-incr-clippy-desktop-${{ matrix.cell }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            rust-incr-clippy-desktop-root-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Install Linux desktop dependencies
         run: |
           sudo rm -f /var/lib/man-db/auto-update
-          sudo apt-get update
+          sudo apt-get update -o Dir::Etc::sourcelist="sources.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" || sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
@@ -530,9 +555,12 @@ jobs:
       - name: cargo clippy
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: sccache
-        run: cargo clippy ${{ matrix.clippy_args }} -- -D warnings
+          CARGO_INCREMENTAL: "1"
+        run: |
+          sleep 1
+          touch /tmp/cargo-incr-start
+          cargo clippy ${{ matrix.clippy_args }} -- -D warnings
+          python3 -c 'import glob, os, shutil; mark = os.path.getmtime("/tmp/cargo-incr-start"); [shutil.rmtree(d) for d in glob.glob("target/debug/incremental/*") if os.path.isdir(d) and max([os.path.getmtime(d)] + [os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs]) < mark]'
 
   rust-desktop-clippy:
     name: Rust desktop clippy on ubuntu-22.04
@@ -567,7 +595,7 @@ jobs:
           if ! command -v sqlite3 >/dev/null || ! command -v xmllint >/dev/null; then
             sudo rm -f /var/lib/man-db/auto-update
             sudo apt-get install -y --no-install-recommends sqlite3 libxml2-utils || {
-              sudo apt-get update
+              sudo apt-get update -o Dir::Etc::sourcelist="sources.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" || sudo apt-get update
               sudo apt-get install -y --no-install-recommends sqlite3 libxml2-utils
             }
           fi
