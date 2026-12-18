@@ -47,19 +47,25 @@ def git_blob_sha1(data: bytes) -> str:
     return hashlib.sha1(header + data).hexdigest()
 
 
-def min_fingerprint_mtime(target_dir: Path) -> float | None:
-    fp_dir = target_dir / "debug" / ".fingerprint"
-    if not fp_dir.is_dir():
+def min_artifact_mtime(target_dir: Path) -> float | None:
+    debug_dir = target_dir / "debug"
+    if not debug_dir.is_dir():
         return None
     oldest: float | None = None
-    for root, _dirs, files in os.walk(fp_dir):
-        for name in files:
-            try:
-                mt = os.stat(os.path.join(root, name)).st_mtime
-            except OSError:
-                continue
-            if oldest is None or mt < oldest:
-                oldest = mt
+    # Cargo <1.100 stores fingerprints under `debug/.fingerprint`; Cargo 1.100+
+    # moved build-dir state under `debug/fingerprint` and `debug/build`.
+    for sub in (".fingerprint", "fingerprint", "deps", "build"):
+        cand = debug_dir / sub
+        if not cand.is_dir():
+            continue
+        for root, _dirs, files in os.walk(cand):
+            for name in files:
+                try:
+                    mt = os.stat(os.path.join(root, name)).st_mtime
+                except OSError:
+                    continue
+                if oldest is None or mt < oldest:
+                    oldest = mt
     return oldest
 
 
@@ -108,9 +114,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
     target_dir = Path(args.target_dir).resolve()
     manifest_path = Path(args.manifest).resolve()
 
-    oldest_fp = min_fingerprint_mtime(target_dir)
+    oldest_fp = min_artifact_mtime(target_dir)
     if oldest_fp is None:
-        print("ci_rust_mtime: no restored Cargo fingerprint directory; skipping")
+        print("ci_rust_mtime: no restored Cargo debug artifacts; skipping")
         return 0
 
     now = time.time()

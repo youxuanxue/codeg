@@ -112,6 +112,60 @@ class CiRustMtimeTest(unittest.TestCase):
             )
             self.assertIn("Checking sample_crate", chk_dirty.stderr)
 
+    def test_cargo_1_100_layout_without_dot_fingerprint_dir_still_restores(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "src-tauri"
+            target_dir = src_dir / "target"
+            manifest = Path(tmp) / "manifest.json"
+            (src_dir / "src").mkdir(parents=True)
+            rs_file = src_dir / "src" / "lib.rs"
+            rs_file.write_text("pub fn v() -> u8 { 7 }\n", encoding="utf-8")
+
+            # Simulate Cargo 1.100+ layout: `debug/deps/` and `debug/build/` exist,
+            # while `debug/.fingerprint` does NOT exist.
+            deps_dir = target_dir / "debug" / "deps"
+            deps_dir.mkdir(parents=True)
+            rlib = deps_dir / "libsample.rlib"
+            rlib.write_bytes(b"artifact")
+            art_time = time.time() - 300.0
+            os.utime(rlib, (art_time, art_time))
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "record",
+                    "--src-dir",
+                    str(src_dir),
+                    "--manifest",
+                    str(manifest),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            checkout_time = time.time()
+            os.utime(rs_file, (checkout_time, checkout_time))
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "restore",
+                    "--src-dir",
+                    str(src_dir),
+                    "--target-dir",
+                    str(target_dir),
+                    "--manifest",
+                    str(manifest),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("fresh=1, dirty=0", res.stdout)
+            self.assertLess(rs_file.stat().st_mtime, art_time)
+
 
 if __name__ == "__main__":
     unittest.main()
