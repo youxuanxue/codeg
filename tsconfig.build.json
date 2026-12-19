@@ -23,6 +23,7 @@
     ".cache",
     "coverage",
     ".cc-switch",
+    "relay-shell",
     ".next/dev/types/validator.ts",
     "**/*.test.ts",
     "**/*.test.tsx"

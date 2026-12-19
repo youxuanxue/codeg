@@ -53,6 +53,8 @@ jobs:
               - 'src/**'
               - 'public/**'
               - 'browser-agent/**'
+              - 'relay-shell/**'
+              - 'src-tauri/apps/codeg-relay/shell/**'
               - 'scripts/**/*.{js,mjs,cjs,ts}'
             rust:
               - '.github/workflows/test.yml'
@@ -114,6 +116,18 @@ jobs:
 
       - name: Browser agent typecheck
         run: pnpm browser:agent:types
+
+      - name: Relay Shell bundle matches its source
+        # `src-tauri/apps/codeg-relay/shell/` is committed so the relay builds
+        # without node (`include_dir!` embeds it); the crates cell below and
+        # the relay's release build would embed a stale one without noticing.
+        run: pnpm relay:shell:check
+
+      - name: Relay Shell typecheck
+        # `relay-shell/` has its own tsconfig (DOM + WebWorker, erasable
+        # syntax only) and is excluded from the app's, so `pnpm build` never
+        # typechecks it.
+        run: pnpm relay:shell:types
 
       - name: Generate Next.js route types and typecheck
         env:

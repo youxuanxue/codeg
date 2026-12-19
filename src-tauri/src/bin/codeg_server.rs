@@ -367,28 +367,6 @@ async fn async_main(
     let extensions_switch =
         codeg_lib::commands::experimental::ExtensionsSwitch::load(&db.conn).await;
 
-    // Reclaim orphaned chat scratch dirs (pre-send drafts that never bound to a
-    // conversation, plus dirs left behind by deleted chat conversations).
-    // Background, non-blocking; failures are logged but non-fatal.
-    {
-        let gc_conn = db.conn.clone();
-        let gc_data_dir = data_dir.clone();
-        tokio::spawn(async move {
-            match codeg_lib::commands::conversations::gc_orphan_chat_dirs_core(
-                &gc_conn,
-                &gc_data_dir,
-            )
-            .await
-            {
-                Ok(n) if n > 0 => {
-                    tracing::info!("[SERVER] chat-dir GC: reclaimed {n} orphan scratch dir(s)")
-                }
-                Ok(_) => {}
-                Err(err) => tracing::error!("[SERVER] chat-dir GC failed: {err}"),
-            }
-        });
-    }
-
     // Create shared broadcaster + internal ACP event bus.
     let broadcaster = Arc::new(WebEventBroadcaster::new());
     let event_bus_metrics = Arc::new(codeg_lib::acp::EventBusMetrics::default());
@@ -830,12 +808,35 @@ async fn async_main(
     // disk; no second log line here.
     codeg_lib::web::handlers::files::purge_upload_staging().await;
 
+    // The port-independent half of the web API, for the relay runtime: the
+    // same state and static pages this listener serves, the upload checks
+    // already done above.
+    codeg_lib::web::runtime::install_shared_web_runtime(Arc::new(
+        codeg_lib::web::runtime::SharedWebRuntime {
+            state: state.clone(),
+            static_dir: static_dir.clone(),
+        },
+    ));
+
     // Codeg Web's SRN sign-in: its settings (CODEG_PUBLIC_URL,
     // CODEG_SRN_CLIENT_ID, CODEG_SRN_CLIENT_SECRET_FILE) checked and logged
     // once, its key in the data directory, its hourly cleanup. Anything
     // missing or invalid only turns SRN sign-in off; instance access does
     // not depend on it.
     codeg_lib::srn::web::start_for_server(&state.db.conn, &state.data_dir);
+
+    // The SpaceRing account of this server: its token read and checked
+    // online in the background, its changes on the web event stream.
+    codeg_lib::srn::instance::start_server(state.emitter.clone());
+
+    // Relay access: connects to the relays when it is switched on. After the
+    // shared web runtime (the router tunnels feed) and the SpaceRing account
+    // (whose changes it follows).
+    codeg_lib::relay::start(
+        state.db.conn.clone(),
+        state.emitter.clone(),
+        state.event_broadcaster.clone(),
+    );
 
     // Build router
     let proxy_auth = match proxy_auth_config {
@@ -990,6 +991,9 @@ async fn async_main(
 /// The server's one shutdown path once its [`ExitTrigger`] fired (plan §5,
 /// deltas D54).
 async fn finish_server(state: &Arc<AppState>) {
+    // Relay tunnels told and closed and the relays left, while the state
+    // their requests run on still stands.
+    codeg_lib::relay::shut_down();
     // Open WebSocket handlers end with the server.
     state.web_server_state.shutdown_signal().trigger();
     // No CLI may find this process once it is going, so nothing starts new
