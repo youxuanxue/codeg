@@ -374,7 +374,7 @@ fn antigravity_launch_args(
         }
     }
     let native = antigravity_native_args(runtime_env)?;
-    for pair in native.chunks_exact(2) {
+    for pair in native.as_chunks::<2>().0 {
         if !args_carry_flag(cmd_args, &pair[0]) {
             cmd_args.push(pair[0].clone());
             cmd_args.push(pair[1].clone());
@@ -3833,21 +3833,13 @@ pub async fn spawn_agent_connection(
             return Err(AcpError::protocol(report.reason.unwrap_or_default()));
         }
         initial_state.antigravity_requires_business = requires_business(&runtime_env);
+        initial_state.antigravity_auth_method =
+            antigravity_handshake_auth_method_for_env(&runtime_env)
+                .map_err(AcpError::protocol)?
+                .map(str::to_owned);
     }
     initial_state.trae_pat_sign_in =
         family == AgentType::Trae && crate::acp::trae::pat_sign_in_requested(&knob_env);
-    initial_state.antigravity_auth_method = if family == AgentType::Antigravity {
-        let auth_env = if agent_type.is_custom() {
-            &knob_env
-        } else {
-            &runtime_env
-        };
-        antigravity_handshake_auth_method_for_env(auth_env)
-            .map_err(AcpError::protocol)?
-            .map(str::to_owned)
-    } else {
-        None
-    };
     // The `/model` picker rows codeg adds for this Claude, named by every
     // session request of the connection. All selectable cc-switch catalog
     // ids ride along: the adapter rejects a model it does not list, so a
