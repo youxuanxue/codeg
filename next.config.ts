@@ -30,9 +30,12 @@ const withNextIntl = createNextIntlPlugin({
 const nextConfig: NextConfig = {
   output: "export",
   // The build type-checks tsconfig.json minus the test files; that file says
-  // why.
+  // why. CI runs `next typegen && tsc` in a dedicated parallel job with cached
+  // `.tsbuildinfo` and a larger V8 heap (`CODEG_SKIP_NEXT_TYPECHECK=1`), while
+  // local `pnpm build` and release builds keep the integrated check enabled.
   typescript: {
     tsconfigPath: "tsconfig.build.json",
+    ignoreBuildErrors: process.env.CODEG_SKIP_NEXT_TYPECHECK === "1",
   },
   // Development-only pages (`page.gallery.tsx`, e.g. the activity timeline
   // gallery) are routes only when CODEG_GALLERY=1, so release builds never

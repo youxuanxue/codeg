@@ -33,11 +33,26 @@ where
 /// A group's commands: their paths as source text (`COMMANDS`, for the
 /// router) and their `generate_handler!`.
 macro_rules! command_group {
-    ($($command:tt)*) => {
-        pub(super) const COMMANDS: &str = stringify!($($command)*);
+    ($($command:path),* $(,)?) => {
+        pub(super) const COMMANDS: &str = stringify!($($command,)*);
 
+        #[cfg(any(not(test), clippy))]
         pub(super) fn handler() -> super::Handler {
-            super::boxed(tauri::generate_handler![$($command)*])
+            super::boxed(tauri::generate_handler![$($command),*])
+        }
+
+        #[cfg(all(test, not(clippy)))]
+        pub(super) fn handler() -> super::Handler {
+            // Skip monomorphizing ~750 `tauri::generate_handler!` async RPC
+            // closures in the `--lib` unit-test binary (no unit test starts a
+            // `tauri::App`); `libcodeg_lib.rlib`, `bin codeg`, integration
+            // tests, and `cargo clippy --all-targets` still compile the real
+            // handlers, while referencing each command function keeps dead-code
+            // analysis identical.
+            let _ = || {
+                $(let _ = $command;)*
+            };
+            super::boxed(|_| false)
         }
     };
 }

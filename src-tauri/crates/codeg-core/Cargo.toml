@@ -9,7 +9,7 @@ publish = false
 default = []
 # The desktop runtime's code paths (Tauri commands, the tray, …); the root
 # package's `tauri-runtime` turns this on.
-tauri-runtime = ["dep:keyring", "dep:tauri", "dep:tauri-plugin-notification"]
+tauri-runtime = ["dep:keyring", "dep:tauri", "dep:tauri-plugin-notification", "dep:tauri-utils"]
 # Test scaffolding the crates above use in their tests.
 test-utils = ["codeg-base/test-utils", "codeg-protocol/test-utils", "codeg-db-schema/test-utils", "codeg-history/test-utils", "codeg-extension/test-utils"]
 
@@ -75,3 +75,19 @@ codeg-protocol = { workspace = true, features = ["test-utils"] }
 codeg-db-schema = { workspace = true, features = ["test-utils"] }
 codeg-history = { workspace = true, features = ["test-utils"] }
 codeg-extension = { workspace = true, features = ["test-utils"] }
+# Align transitive feature sets (`tower-http`, `async-compression`, `crypto-common`)
+# with the root crate so split CI test cells share cached `.rlib` artifacts.
+aes-gcm = { workspace = true }
+async_zip = { workspace = true }
+axum-test = { workspace = true }
+futures-lite = { workspace = true }
+getrandom = { workspace = true }
+idna = { workspace = true }
+insta = { workspace = true }
+semver = { workspace = true }
+toml = { workspace = true }
+tokio-tungstenite-compat = { workspace = true }
+tower-http = { workspace = true }
+
+[build-dependencies]
+tauri-utils = { version = "2.10", features = ["resources"], optional = true }
