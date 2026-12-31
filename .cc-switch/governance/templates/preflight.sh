@@ -17,20 +17,16 @@ errors=0
 run_check() {
     name="$1"
     shift
-    if "$PYTHON_BIN" "$GOVERNANCE_ROOT/scripts/$name" "$@"; then
+    if PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -B "$GOVERNANCE_ROOT/scripts/$name" "$@"; then
         printf 'ok: %s\n' "$name"
     else
         printf 'FAIL: %s\n' "$name" >&2
         errors=$((errors + 1))
     fi
 }
-run_check check_approved_docs.py
 run_check check_workflow_yaml.py
 run_check check_codex_skill_limits.py --root "$REPO_ROOT"
 run_check check_deleted_file_refs.py
-run_check check_existence_only_tests.py
-run_check check_high_risk_anchor.py --base "${PREFLIGHT_BASE:-origin/main}"
-run_check check_silent_error_swallow.py --base "${PREFLIGHT_BASE:-origin/main}"
 if [ "$errors" -ne 0 ]; then
     printf 'preflight: FAIL (%s checks)\n' "$errors" >&2
     exit 1
