@@ -10,6 +10,7 @@ import {
 import { useTranslations } from "next-intl"
 import { AppWindow, ShieldCheck, ShieldOff } from "lucide-react"
 import { readWorkspaceFileBase64 } from "@/lib/api"
+import { toErrorMessage } from "@/lib/app-error"
 import {
   extractHtmlTitle,
   inlineHtmlResources,
@@ -230,7 +231,7 @@ export function InlineHtmlPreview({
       .catch((err) => {
         if (!cancelled) {
           setInlined(null)
-          setError(String(err))
+          setError(toErrorMessage(err))
         }
       })
     return () => {
@@ -258,7 +259,7 @@ export function InlineHtmlPreview({
               aria-pressed={trusted}
               title={t("htmlPreviewTrustHint")}
               className={cn(
-                "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors",
+                "inline-flex shrink-0 items-center gap-1.5 rounded-4xl px-2.5 py-1 text-xs transition-colors",
                 trusted
                   ? "text-amber-600 dark:text-amber-500 hover:bg-amber-500/10"
                   : "text-muted-foreground hover:bg-primary/8"
@@ -277,7 +278,7 @@ export function InlineHtmlPreview({
                 onClick={onUseGuest}
                 title={tDoc("useGuest")}
                 aria-label={tDoc("useGuest")}
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-primary/8"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-4xl text-muted-foreground hover:bg-primary/8"
               >
                 <AppWindow className="h-3.5 w-3.5" />
               </button>

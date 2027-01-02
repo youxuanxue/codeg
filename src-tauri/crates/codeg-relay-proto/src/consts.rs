@@ -133,17 +133,20 @@ pub const KEY_LINK_FRAGMENT: &str = "key=";
 
 /// `aud` every SRN relay token must carry.
 pub const SRN_TOKEN_AUDIENCE: &str = "codeg-relay";
+/// `aud` every SRN pairing ticket must carry (§8.5). Different from
+/// [`SRN_TOKEN_AUDIENCE`], so neither kind passes for the other.
+pub const PAIR_TICKET_AUDIENCE: &str = "codeg-relay-pair";
+/// Largest allowed `exp - iat` of a pairing ticket (5 minutes).
+pub const PAIR_TICKET_MAX_LIFETIME_SECS: i64 = 300;
+/// Longest `jti` a pairing ticket may carry.
+pub const PAIR_TICKET_JTI_MAX_LEN: usize = 64;
 /// Production SRN issuer.
 pub const SRN_ISSUER: &str = "https://spacering.net";
 /// JWKS path on the issuer.
 pub const SRN_JWKS_PATH: &str = "/.well-known/codeg-relay/jwks.json";
-/// SpaceRing relay hosts (region nodes, `shellDomain`s and the page origins
-/// under them) end with this, and SRN tokens are only sent to relays whose
-/// host does. Kept apart from SpaceRing's own site so no page a relay serves
-/// is same-site with it.
-pub const SRN_RELAY_HOST_SUFFIX: &str = ".relay.codeg.app";
 /// A region's SpaceRing API origin (`api`), when not the main site, ends
-/// with this.
+/// with this; no relay does (region nodes, `shellDomain`s), so that no page
+/// a relay serves is same-site with SpaceRing's own site.
 pub const SRN_API_HOST_SUFFIX: &str = ".spacering.net";
 /// Clock skew allowed on `iat`/`exp`.
 pub const TOKEN_CLOCK_SKEW_SECS: i64 = 60;
@@ -168,6 +171,9 @@ pub mod feature {
     pub const SRN_TOKEN: &str = "srn-token";
     pub const SHELL: &str = "shell";
     pub const DRAIN: &str = "drain";
+    /// The relay admits account pairings (§5, §8.5): an SRN relay that
+    /// verifies pairing tickets. Relays before 0.1.4 lack it.
+    pub const ACCOUNT: &str = "account";
 }
 
 /// `caps` values of the Host's `hello`: what the Host understands beyond
@@ -182,6 +188,9 @@ pub mod host_cap {
     pub const DEVICES_SYNC: &str = "devices-sync";
     /// Sends the continuation key `cont` in `auth`.
     pub const CONT: &str = "cont";
+    /// Answers `conn.open` of kind `account` (§8.5). Sent on SpaceRing
+    /// links only: a relay routes account pairings to a Host that sent it.
+    pub const ACCOUNT: &str = "account";
     /// Every value above, in the order a Host sends them.
     pub const ALL: [&str; 4] = [DRAIN, AUTH_REFRESH, DEVICES_SYNC, CONT];
 }
@@ -206,6 +215,9 @@ pub mod code {
     pub const UNKNOWN_DEVICE: &str = "unknown_device";
     pub const REPLACED: &str = "replaced";
     pub const DRAINING: &str = "draining";
+    /// The Host cannot take an account pairing (§5): it did not send the
+    /// `account` cap.
+    pub const HOST_OUTDATED: &str = "host_outdated";
 }
 
 /// `reason` values of tunnel CTRL messages.
@@ -220,6 +232,8 @@ pub mod reason {
     pub const REVOKED: &str = "revoked";
     pub const UPDATE_HOST: &str = "update_host";
     pub const UPDATE_SHELL: &str = "update_shell";
+    /// Close reason of an account pairing whose ticket the Host refused.
+    pub const BAD_TICKET: &str = "bad_ticket";
 }
 
 /// WebSocket close codes.
@@ -240,6 +254,8 @@ pub mod close {
     pub const PAIR_SUPERSEDED: u16 = 4410;
     /// Over a limit.
     pub const OVER_LIMIT: u16 = 4413;
+    /// The Host is too old for what the Device asked (an account pairing).
+    pub const HOST_OUTDATED: u16 = 4426;
     /// Rate limited.
     pub const RATE_LIMITED: u16 = 4429;
     /// Relay draining.

@@ -48,6 +48,58 @@ describe("toolCallStatus", () => {
     ).toBe("cancelled")
   })
 
+  it("reads a call the user stopped in Codex as interrupted", () => {
+    // Verbatim from a 0.179.0 rollout, which marks neither as an error.
+    for (const output of [
+      "Wall time: 4.0 seconds\naborted by user",
+      "aborted by user after 2.8s",
+    ]) {
+      expect(toolCallStatus(call({ output }))).toBe("cancelled")
+      expect(
+        toolCallStatus(call({ state: "output-error", errorText: output }))
+      ).toBe("cancelled")
+    }
+    // A command that prints the words is still one that ran.
+    for (const output of [
+      "aborted by user",
+      "deploy aborted by user after 2.8s",
+      "aborted by user after 2.8s\nretrying",
+    ]) {
+      expect(toolCallStatus(call({ output }))).toBe("succeeded")
+    }
+  })
+
+  it("takes the transcript item's own status first", () => {
+    expect(toolCallStatus(call({ itemStatus: "cancelled" }))).toBe("cancelled")
+    expect(
+      toolCallStatus(
+        call({
+          state: "output-error",
+          itemStatus: "failed",
+          errorText: "denied",
+          approval: {
+            request_id: "r1",
+            intent: { action: "reject", scope: "once" },
+          },
+        })
+      )
+    ).toBe("rejected")
+    // A failure the user had allowed is a plain failure.
+    expect(
+      toolCallStatus(
+        call({
+          state: "output-error",
+          itemStatus: "failed",
+          errorText: "boom",
+          approval: {
+            request_id: "r1",
+            intent: { action: "allow", scope: "once" },
+          },
+        })
+      )
+    ).toBe("failed")
+  })
+
   it("lets a pending permission win", () => {
     expect(toolCallStatus(call({}), { awaiting: true })).toBe("awaiting")
   })

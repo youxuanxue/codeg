@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { SettingCard, SettingRow } from "@/components/shared/setting-card"
+import { toErrorMessage } from "@/lib/app-error"
 import type {
   PersonalAgentDayHours,
   PersonalAgentProfile,
@@ -69,9 +70,7 @@ export function HoursLine({
     setError(null)
     onChange({ op: "hours", day: kind, start, end })
       .then(() => setDraft(null))
-      .catch((e: unknown) =>
-        setError(e instanceof Error ? e.message : String(e))
-      )
+      .catch((e: unknown) => setError(toErrorMessage(e)))
   }
   const how = hours.set
     ? t("setByYou")
@@ -286,9 +285,9 @@ export function SeenCard({
                     <span className="w-28 shrink-0 truncate">
                       {agentName(a.agent_type)}
                     </span>
-                    <span className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
+                    <span className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-4xl bg-muted">
                       <span
-                        className="block h-full rounded-full bg-primary/60"
+                        className="block h-full rounded-4xl bg-primary/60"
                         style={{ width: `${a.percent}%` }}
                       />
                     </span>

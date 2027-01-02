@@ -116,6 +116,36 @@ pub async fn relay_measure_srn_regions() -> Result<Json<RelayStatus>, AppCommand
         .map(Json)
 }
 
+pub async fn relay_get_srn_account_auto_approve() -> Result<Json<bool>, AppCommandError> {
+    commands::relay_get_srn_account_auto_approve_core(&*require_runtime()?)
+        .await
+        .map(Json)
+}
+
+/// Letting the account's devices in without asking changes who may come
+/// in: never from a direct-access device.
+pub async fn relay_set_srn_account_auto_approve(
+    auth: Option<Extension<AuthKind>>,
+    Json(params): Json<EnabledParams>,
+) -> Result<Json<bool>, AppCommandError> {
+    refuse_device(&auth)?;
+    commands::relay_set_srn_account_auto_approve_core(&*require_runtime()?, params.enabled)
+        .await
+        .map(Json)
+}
+
+/// How this computer reaches its relays: a wrong choice cuts every one of
+/// them off, so never from a direct-access device.
+pub async fn relay_set_use_proxy(
+    auth: Option<Extension<AuthKind>>,
+    Json(params): Json<EnabledParams>,
+) -> Result<Json<RelayStatus>, AppCommandError> {
+    refuse_device(&auth)?;
+    commands::relay_set_use_proxy_core(&*require_runtime()?, params.enabled)
+        .await
+        .map(Json)
+}
+
 pub async fn relay_add_own(
     auth: Option<Extension<AuthKind>>,
     Json(params): Json<AddOwnParams>,

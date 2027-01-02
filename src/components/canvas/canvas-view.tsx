@@ -91,6 +91,7 @@ import {
   hasContentWriteInFlight,
   useCanvasStore,
 } from "@/stores/canvas-store"
+import { dropDraftSource } from "@/stores/draft-sources-store"
 import { NOTE_H, NOTE_W } from "./add-node-menu"
 import { CanvasConversationDrawer } from "./canvas-conversation-drawer"
 import { useBoardNodes, useCanvasData } from "./canvas-data"
@@ -1011,6 +1012,7 @@ function CanvasFlow({
       // and only one of them was ever going to be remembered.
       if (sendingDraftsRef.current.has(draftId)) return
       setDraftsPersisted((prev) => prev.filter((d) => d.id !== draftId))
+      dropDraftSource(draftSurfaceKey(draftId))
     },
     [setDraftsPersisted]
   )
@@ -1921,7 +1923,7 @@ function CanvasFlow({
       // the first message. Both entry points (the "+" menu and Cmd/Ctrl+N) come
       // through this function, so they can't drift apart.
       const target = resolveNewConversationTarget(activeFolderId, allFolders)
-      // A best guess only: the card's AgentSelector corrects it through
+      // A best guess only: the card's agent fallback corrects it through
       // `onFallback` once the fresh agent list says this one isn't usable —
       // the same self-correction draft TABS rely on.
       const folderDefault =
@@ -2299,7 +2301,7 @@ function CanvasFlow({
                   height: dropHint.rect.height,
                 }}
               >
-                <span className="mt-1 rounded-full bg-primary/90 px-2 py-0.5 text-[11px] font-medium text-primary-foreground">
+                <span className="mt-1 rounded-4xl bg-primary/90 px-2 py-0.5 text-[11px] font-medium text-primary-foreground">
                   {t("mergeIntoNewRegion")}
                 </span>
               </div>
@@ -2363,7 +2365,7 @@ function CanvasFlow({
             <button
               type="button"
               className={cn(
-                "pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50",
+                "pointer-events-auto inline-flex items-center gap-1.5 rounded-4xl bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50",
                 seeding && "opacity-70"
               )}
               onClick={() => void seedFromWorkspace()}

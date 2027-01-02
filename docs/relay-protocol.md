@@ -20,6 +20,15 @@ addresses and timing, and can drop or delay traffic, but cannot read or
 alter what Host and Device exchange, nor pair a Device of its own past the
 SAS comparison.
 
+Account pairing (§9.3) has no SAS: the Host's user approves a Device
+because it belongs to the Host's SpaceRing account, and a pairing ticket
+(§8.5) is what proves that. Whoever controls that account, or SpaceRing's
+ticket signing keys, can therefore ask to pair; with the Host's setting that
+approves such Devices without asking, they can pair. A relay alone still
+cannot: a ticket it forwards names the Device's Noise key (`dpk`), which the
+Host checks against the handshake, so the relay cannot use it for a key of
+its own.
+
 It does not protect against whoever serves the **Shell**. The Shell is the
 code that reads the pairing secret from the link's fragment, creates and
 stores the Device's keys and token, runs the handshakes, shows the SAS and
@@ -48,6 +57,7 @@ operator then holds that position instead.
 | device token `T` | 32 random bytes chosen by the Device. `tokenHash = b64u(SHA-256(T))`. |
 | access key | `crk_` + b64u(32 random bytes). The relay stores `SHA-256(key)` only. |
 | continuation key `cont` | 32 random bytes, b64u. Drawn by the Host per link (§3.1). The relay stores `SHA-256` of the decoded bytes only. |
+| pairing ticket `jti` | 1–64 characters of the b64u alphabet; SpaceRing draws 16 random bytes, b64u. Names one SRN pairing ticket (§8.5); relays and Hosts compare it as an opaque string. |
 | page origin | `https://<hostId>.<shellDomain>`, e.g. `https://<hostId>.kr.relay.codeg.app`: the origin a SpaceRing-paired Device loads the Shell from (§8.4, §13). Never a relay origin. |
 | relay origin | `scheme "://" host [":" port]`: lowercase scheme and host, IDN to punycode, default port (443 for https/wss, 80 for http/ws) removed, `wss`→`https` and `ws`→`http`, no path, no trailing slash. Two origins are equal iff their normalized strings are equal. |
 | timestamps | Unix seconds (integer) unless the field name ends in `Ms`. |
@@ -59,7 +69,7 @@ UTF-8 bytes of the given string, output length `L` bytes.
 
 | Request | Response |
 |---|---|
-| `GET /v1` | `200 {"protocol":1,"features":[…],"auth":"access-key"\|"srn","version":"x.y.z"}`. Features in v1: `access-key` or `srn-token` (exactly one), `shell`, `drain`. Clients decide by features, never by version. |
+| `GET /v1` | `200 {"protocol":1,"features":[…],"auth":"access-key"\|"srn","version":"x.y.z"}`. Features in v1: `access-key` or `srn-token` (exactly one), `shell`, `drain`, and `account` on a relay that admits account pairings (§5; SRN relays from 0.1.4). Clients decide by features, never by version. |
 | `GET /v1/ping` | `204` |
 | `GET /healthz` | `200 ok` |
 | `GET /metrics` | Prometheus text, counters and gauges only; host ids appear only as an 8-char hash prefix. Served only on the separate metrics listener (`--metrics-listen`); on the public listener it is always `404`, and a relay without a metrics listener serves it nowhere. |
@@ -78,8 +88,9 @@ Page domain. A relay may be given a page domain `P` (`--page-domain`,
 then serves the Shell documents — `/`, the `text/html` fallback of any other
 `GET`, `/__relay/sw.js` and `/__relay/manifest.webmanifest` — only when the
 request's host name is `<hostId>.<label>.<P>` (a well-formed hostId, then a
-single DNS label such as a region's), and answers `404` to them under any
-other name. The host name is the `Host` header (or, without one, the
+single DNS label such as a region's) or `<hostId>.<shellDomain>` of a region
+in the configuration it serves (§8.4, relays after 0.1.6), and answers `404`
+to them under any other name. The host name is the `Host` header (or, without one, the
 authority of the request URI), with any port and trailing dots removed and
 letters lowercased; a name starting with `[` (an IPv6 literal) is never a
 page address. So a node's own name or address never runs an App. Everything
@@ -117,9 +128,13 @@ error (close 4400). Maximum control frame 16 KiB.
    - `auth-refresh`: it sends `auth.refresh` and reads `auth.ok` (§3.3);
    - `devices-sync`: it sends `devices.sync` and reads `devices.synced` /
      `devices.rejected` (§3.3);
-   - `cont`: it sends the continuation key `cont` in `auth` (below, §3.2).
+   - `cont`: it sends the continuation key `cont` in `auth` (below, §3.2);
+   - `account`: it answers `conn.open` of kind `account` (§9.3). Sent on
+     SpaceRing links only (an SRN login); the relay sends an account
+     pairing only to a Host whose `hello` carried it (§5).
 
-   Current Hosts send all four (`host_cap::ALL` in `codeg-relay-proto`).
+   Current Hosts send the first four (`host_cap::ALL` in
+   `codeg-relay-proto`) on every link, and add `account` on SpaceRing links.
 2. Relay → `{"t":"challenge","nonce":"<b64u 32 random bytes>"}`
 3. Host → `{"t":"auth","sig":"<b64u Ed25519 signature>","cred":CRED,"cont":"<b64u 32 B>"}` (within 10 s
    of the challenge, so a login takes at most about 20 s; a missing frame
@@ -175,8 +190,8 @@ Device connections depends on how the session ended:
 `min(end + 30 s, exp of the ended session's token)` (end + 30 s on
 access-key relays). During it:
 
-- The Host has no session on this relay: every new `pair` and `resume` for it
-  gets 4404 (§5).
+- The Host has no session on this relay: every new `pair`, `resume` and
+  `account` for it gets 4404 (§5).
 - A new login for the same `hostId` carrying the same `cont` takes the kept
   connections over: they join the new session, count toward its
   `limits.conns` and `limits.bps`, give their share back to the new session
@@ -202,11 +217,11 @@ the link it belongs to is never let through.
 |---|---|---|
 | H→R | `{"t":"pair.arm","gateHash":"<b64u SHA-256(gate)>","exp":<unix s>}` | One pairing gate per Host (replaces any previous). The relay clamps `exp` to ≤ now + 300 s. In memory only. |
 | H→R | `{"t":"pair.disarm"}` | Remove the gate. |
-| H→R | `{"t":"devices.sync","rev":u64,"devices":[{"tag":"…","tokenHash":"…"}]}` | Full replacement. Sent after every `ready` and on every change. Until the first `devices.sync` of a session is accepted, the relay answers every `pair` and `resume` for this Host with 4404 (§5); once one is accepted (even an empty list), an unknown device gets 4403. |
+| H→R | `{"t":"devices.sync","rev":u64,"devices":[{"tag":"…","tokenHash":"…"}]}` | Full replacement. Sent after every `ready` and on every change. Until the first `devices.sync` of a session is accepted, the relay answers every `pair`, `resume` and `account` for this Host with 4404 (§5); once one is accepted (even an empty list), an unknown device gets 4403. |
 | R→H | `{"t":"devices.synced","rev":u64}` | Accepted. |
 | R→H | `{"t":"devices.rejected","rev":u64,"code":"device_limit","max":u32}` | List longer than `limits.devices`; relay keeps the previous list. Host trims to `max` and resends. |
 | H→R | `{"t":"auth.refresh","token":"<JWS>"}` | SRN only. The Host sends it at `expiresAt − min(3600 s + j, L / 2)`, where `j` is uniform in 0–600 s, drawn once per token, and `L` is the token's remaining lifetime when the Host received it: normally 1 h to 1 h 10 min before expiry, so that a SpaceRing outage of up to an hour costs nothing, while a short-lived token is refreshed half-way instead of in a loop. A Host that cannot get a new token retries with backoff until `expiresAt`. The new token must carry the same `hid` and `sub`, else close 4401. New limits below current use (more of the account's Hosts online than `lim.hosts`, or a synced device list longer than `lim.devices`) → `error` `host_limit` / `device_limit` and close 4413; connections above a lowered `conns` finish normally. Relay answers `{"t":"auth.ok","expiresAt":…}`. Token expiry without refresh → close 4401. |
-| R→H | `{"t":"conn.open","connId":"…","ticket":"…","kind":"pair"\|"resume","tag":"…"?}` | A Device passed the gate; `tag` present for `resume`. The Host opens a data connection within 10 s. |
+| R→H | `{"t":"conn.open","connId":"…","ticket":"…","kind":"pair"\|"resume"\|"account","tag":"…"?}` | A Device passed the relay's checks of its first frame (§5): the gate (`pair`), its device token (`resume`) or its pairing ticket (`account`); `tag` present for `resume` only. The Host opens a data connection within 10 s. |
 | R→H | `{"t":"conn.gone","connId":"…"}` | The Device side closed before or after splicing. |
 | R→H | `{"t":"drain","graceMs":u32}` | The relay is going down; see §7. |
 | both | `{"t":"ping","n":u64}` / `{"t":"pong","n":u64}` | Every 15 s from either side; no frame of any kind for 25 s → close 4408. |
@@ -235,6 +250,38 @@ First frame (text, within 2 s), one of:
   gate on this relay**.
 - `{"t":"resume","v":1,"tag":"…","token":"<b64u T>"}` — the relay compares
   `SHA-256(T)` with the synced `tokenHash` of `tag`.
+- `{"t":"account","v":1,"ticket":"<SRN pairing ticket>"}` — an account
+  pairing (§9.3): a Device signed in to the Host's SpaceRing account shows a
+  pairing ticket (§8.5) instead of a gate. Only SRN relays from 0.1.4 admit
+  it (feature `account`, §2); an older relay closes 4400. The relay checks,
+  in this order:
+  1. too many failed pairing attempts from this IP (below) → 4429, before
+     anything else;
+  2. no control session for `hostId`, a grace period, or a session whose
+     first `devices.sync` was not accepted yet → 4404;
+  3. the session did not log in with an SRN token (an access key) → 4401;
+     its `hello` did not carry the `account` cap (§3.1) → **4426**
+     (`host_outdated`);
+  4. the relay already holds 10 000 unexpired ticket ids (below) → 4429;
+  5. the ticket does not verify by §8.5 against the relay's JWKS, with the
+     configured issuer; `hid` is not this `hostId`; `sub` is not the account
+     of the session's current token (its login, or its latest accepted
+     `auth.refresh`, which keeps the account, §3.3); or the relay holds its
+     `jti` → 4401. These refusals count as failed pairing attempts of the
+     IP. The JWKS is the one §8.2 describes, used as for a new login: a
+     ticket with an unknown `kid` refetches it (at most once a minute),
+     and while the last successful fetch is more than 7 days old or the
+     JWKS has no keys every ticket gets 4401 (not counted against the IP);
+  6. `limits.conns` reached → 4413.
+
+  Then, in one atomic step, the relay records the `jti` until `exp + 60`
+  and sends the Host `conn.open` with `kind` `account` and no `tag`; a
+  refused ticket records nothing. From here on it is a pairing connection:
+  it counts toward `limits.conns`, and is spliced and `accepted` as below.
+  The relay never drops a recorded `jti` before `exp + 60`, when the ticket
+  no longer verifies anyway; while it holds 10 000 of them, new account
+  pairings get 4429 until some expire. Each relay keeps its own record, so
+  the Host checks the `jti` again (§9.3).
 
 On success the relay sends the Host `conn.open`, waits for the Host's data
 connection (≤ 10 s, else close 4408), splices, then sends the Device
@@ -242,14 +289,17 @@ connection (≤ 10 s, else close 4408), splices, then sends the Device
 close without involving the Host: Host offline 4404; gate mismatch, gate
 used or expired 4401; unknown tag or token mismatch 4403
 (`unknown_device`); `limits.conns` reached 4413; too many failed pairing
-gates from this IP 4429. The per-IP and relay-wide limits refuse before the
+attempts from this IP 4429; and the `account` refusals above (4401, 4426,
+4429). Wrong gates and refused pairing tickets count together toward the
+per-IP limit (§7), which applies to `pair` and `account` alike; `resume` is
+not subject to it. The per-IP and relay-wide limits refuse before the
 upgrade (HTTP `429` / `503`, §7), which a browser only sees as a failed
 connection (close 1006).
 
-"Host offline" (4404, retryable) covers three cases, for `pair` and `resume`
-alike: no control session for this `hostId`; a grace period (§3.2), during
-which the Host has not logged in again yet; and a session whose first
-`devices.sync` has not been accepted yet (§3.3). The relay never answers
+"Host offline" (4404, retryable) covers three cases, for `pair`, `resume`
+and `account` alike: no control session for this `hostId`; a grace period
+(§3.2), during which the Host has not logged in again yet; and a session
+whose first `devices.sync` has not been accepted yet (§3.3). The relay never answers
 4403 before it has a device list, so a Host that just logged in, or just
 moved to this relay, is never mistaken for one that removed the Device.
 
@@ -265,7 +315,8 @@ moved to this relay, is never mistaken for one that removed the Device.
 | 4409 | Replaced by a newer control connection |
 | 4410 | `pair_superseded`: another connection won this pairing secret (sent by the Host on its data connection; the relay passes it to the Device) |
 | 4413 | Over a limit |
-| 4429 | Rate limited (pairing gate failures; the other limits answer before the upgrade, §7) |
+| 4426 | `host_outdated`: the Host cannot take an account pairing, because its `hello` did not carry the `account` cap (§5); the Host's Codeg needs updating |
+| 4429 | Rate limited (failed pairing attempts from this IP; a relay holding its maximum of account pairing ticket ids; the other limits answer before the upgrade, §7) |
 | 4503 | Relay draining |
 
 ## 7. Limits and drain
@@ -283,11 +334,16 @@ moved to this relay, is never mistaken for one that removed the Device.
 - Per Host: `limits.devices` synced devices, `limits.conns` concurrent spliced
   Device connections, `limits.bps` token bucket over both directions (bucket
   size 1 s of traffic).
-- Pairing gate failures: ≤ 5 per IP per minute (4429 after, once upgraded).
+- Failed pairing attempts (wrong gates and refused pairing tickets
+  together): ≤ 5 per IP per minute (4429 after, once upgraded, for `pair`
+  and `account`).
+- Account pairing ticket ids: at most 10 000 unexpired ones per relay, none
+  dropped before it expires; at the maximum new account pairings get 4429
+  (§5).
 - A refusing close (a failed or timed-out login, `draining`, a refused or
-  missing first frame `pair`, `resume` or `ticket`, an unknown `connId`)
-  does not wait for the peer's close frame: the relay reads off the frames
-  that have already arrived and drops the socket.
+  missing first frame `pair`, `resume`, `account` or `ticket`, an unknown
+  `connId`) does not wait for the peer's close frame: the relay reads off
+  the frames that have already arrived and drops the socket.
 - SRN: at most `limits.hosts` concurrent control connections with the same
   `sub` on this relay (4413).
 - `drain`: on SIGTERM the relay sends `drain{graceMs:30000}` to every Host,
@@ -355,11 +411,12 @@ effect at the next refresh, within 10 min (relays before 0.1.2 keep such
 sessions until they restart or the Host logs in again).
 
 One token is valid on every SpaceRing node (`aud` is the fixed
-`codeg-relay`). A Host sends SRN tokens only to relay origins that are both
-the `url` of a node in its effective region configuration (§8.4) and whose
-host ends with the relay suffix `.relay.codeg.app` (debug builds may
-override the suffix with `CODEG_SRN_RELAY_SUFFIX`). SpaceRing's own site and
-its API origins (`.spacering.net`) are never relays. Page origins and region
+`codeg-relay`). A Host sends SRN tokens only to relay origins that are the
+`url` of a node in its effective region configuration (§8.4). A node may
+live under any domain, always over `https` (debug builds started with
+`CODEG_SRN_RELAY_LOOPBACK` set also accept `http` on loopback addresses).
+SpaceRing's own site and its API origins (`spacering.net` and every name
+under it) are never relays. Page origins and region
 entries are never node urls (§8.4), so they never receive a token.
 
 ### 8.3 SRN relay API (Host → SpaceRing)
@@ -448,13 +505,17 @@ serve it to Devices (§2). Example:
 
 Validation. Codeg, SpaceRing relays and SpaceRing itself check every rule
 below; a configuration failing any one is rejected **whole**, and the
-previous one stays in use. Two suffixes apply: the relay suffix `R` =
-`.relay.codeg.app` for everything a browser or a token goes to (nodes,
-entries, page origins), and the API suffix `A` = `.spacering.net` for
-SpaceRing's API origins. They are kept apart so that no page a relay serves
-is same-site with SpaceRing's own site (its sign-in, its cookies). Debug
-builds of Codeg may replace `R` with `CODEG_SRN_RELAY_SUFFIX` (`A` stays)
-and then also accept `http://` origins on loopback addresses.
+previous one stays in use. Relays may live under any domain; SpaceRing's
+API origins stay under the API suffix `A` = `.spacering.net`, and no relay
+does, so that no page a relay serves is same-site with SpaceRing's own site
+(its sign-in, its cookies). Debug builds of Codeg started with
+`CODEG_SRN_RELAY_LOOPBACK` set also accept `http://` origins on loopback
+addresses.
+
+Versions that predate this rule (Codeg up to 0.60.0, Codeg Mobile up to
+2.3.0, `codeg-relay` up to 0.1.6) accept only names under `.relay.codeg.app`
+without a port. They reject a configuration naming any other domain and keep
+the last one they had.
 
 - At most 65536 bytes of JSON. `v == 1`, `rev ≥ 1`.
 - 1–16 regions; 1–32 nodes per region; at most 64 nodes in total (so a
@@ -462,16 +523,15 @@ and then also accept `http://` origins on loopback addresses.
 - Region ids and node ids match `[a-z][a-z0-9-]{0,15}` (and so are never a
   26-character hostId), and are unique across the whole configuration: a
   region id never equals a node id.
-- A node `url` is an `https://` origin in normalized form (§1) with no port,
-  path or user info; its host ends with `R`; no two nodes share a `url`.
+- A node `url` is an `https://` origin in normalized form (§1), with a port
+  only when it is not 443, and no path or user info. Its host is a domain
+  name of at least two labels (never an IP address), and neither
+  `spacering.net` nor a name under it. No two nodes share a `url`.
 - `api` is the SpaceRing origin (`https://spacering.net`) or an `https://`
-  origin of the same form whose host ends with `A`.
-- A `shellDomain` is a lowercase host name ending with `R`, different in
-  every region. No node host equals a `shellDomain` or ends with
-  `.<shellDomain>`.
-- Every `shellDomain` without its first label is the same parent domain `P`
-  (`relay.codeg.app` in production), and every node host ends with
-  `.P`. This is the rule the Device applies to the catalog (§13.4).
+  origin without a port whose host ends with `A`.
+- A `shellDomain` is a lowercase domain name of at least two labels, neither
+  `spacering.net` nor a name under it, different in every region. No node
+  host equals a `shellDomain` or ends with `.<shellDomain>`.
 
 Effective configuration (Host). The Host loads the embedded copy and its
 cached copy and uses the one with the higher `rev`, so a newer Codeg build
@@ -482,8 +542,48 @@ after a network error or a 5xx answer, gives each attempt 5 s and at most
 64 KiB, follows no redirect and sends no credential. It adopts and caches a
 fetched configuration when it is valid and its `rev` is not lower than the
 effective one. No signature is needed: the Host fetches it itself over HTTPS
-from SpaceRing's own names, and every name the configuration can contain is
-under `R` or, for `api`, under `A`.
+from SpaceRing's own names, which is what vouches for the nodes it lists.
+
+### 8.5 SRN pairing ticket
+
+SpaceRing issues a pairing ticket to a Device signed in to a SpaceRing
+account, for one Host of that account and one Device key
+(`POST https://spacering.net/api/client/v1/relay/pair-ticket`, scope
+`relay:pair`, body `{"host_id","device_pk"}`). The Device shows it to the
+relay in its first frame (§5) and to the Host in msg1 (§9.3), which lets it
+ask the Host for pairing without a pairing link. The ticket follows the
+rules of §8.2 for its form and header: a compact JWS of at most 8192 bytes,
+strict b64u segments, header `{"alg":"EdDSA","kid":"…","typ":"JWT"}` with
+the same refusals, signed by a key of the same JWKS. Claims:
+
+```json
+{"iss":"https://spacering.net","aud":"codeg-relay-pair","sub":"<SRN number as decimal string>",
+ "hid":"<hostId>","dpk":"<b64u X25519 public key, 32 B>","iat":0,"exp":0,"jti":"<b64u 16 random bytes>"}
+```
+
+Valid iff the signature verifies with the JWKS key `kid`, `iss` equals the
+configured issuer, `aud == "codeg-relay-pair"` (`PAIR_TICKET_AUDIENCE`; a
+single string, an array is rejected), `sub` is a canonical decimal u64,
+`hid` is a well-formed hostId, `dpk` is the b64u of 32 bytes that are not a
+small-order X25519 key (§9.2), `jti` is 1–64 characters of the b64u
+alphabet (§1), `iat` and `exp` are integers in `0..=2^53-1` written as JSON
+integer literals, `exp > iat`, `iat - 60 ≤ now < exp + 60`, and
+`exp - iat ≤ 300` (`PAIR_TICKET_MAX_LIFETIME_SECS`; SpaceRing issues tickets
+for 5 minutes). A ticket carries no `tier` or `lim`; other claims are
+ignored. Because the two `aud` values differ, a relay token never passes as
+a pairing ticket nor a pairing ticket as a relay token. `codeg-relay-proto`
+implements these checks (`verify_pair_ticket`); the relay and the Host both
+call it, then check the claims against what they know.
+
+What a ticket binds: the account (`sub`), the Host (`hid`) and the Device's
+Noise static key (`dpk`), for 5 minutes. It is single use, checked
+separately by every relay (§5) and by the Host (§9.3): each records the
+`jti` of every ticket it accepted, atomically with accepting it, keeps it
+until `exp + 60`, when the ticket no longer verifies anyway, and refuses a
+`jti` it holds. Neither drops an unexpired record to make room. A Device
+requests a new ticket for every attempt to pair, and may show that ticket
+to several nodes in one attempt (§9.3, account pairing step 3); the Host
+accepts it at most once.
 
 ## 9. End-to-end encryption
 
@@ -502,6 +602,8 @@ initiator; the Host is the responder.
 - Pairing: `Noise_IKpsk1_25519_AESGCM_SHA256`, PSK =
   `HKDF(S, "codeg-relay/psk", 32)`.
 - Resume: `Noise_IK_25519_AESGCM_SHA256`.
+- Account pairing (§9.3): `Noise_IK_25519_AESGCM_SHA256`, with the
+  `hostNoisePk` the Device took from SpaceRing's host list.
 
 Small-order keys: an X25519 public key of small order makes every DH with it
 all zeros. Both sides refuse such a key wherever the peer supplies it — the
@@ -512,10 +614,10 @@ not refuse them itself checks that the DH result is not all zeros.
 
 Handshake payloads are UTF-8 JSON:
 
-| Message | Pairing | Resume |
-|---|---|---|
-| msg1 (Device→Host) | `{"proto":[1],"name":"<device name>","ua":"<user agent>","tokenHash":"<b64u SHA-256(T)>"}` | `{"proto":[1],"tag":"…"}` |
-| msg2 (Host→Device) | `{"proto":1,"hostVersion":"…","buildId":"…","hostName":"…","caps":[],"hostPk":"<b64u Ed25519 public key, 32 B>","noiseSig":"<b64u Ed25519 signature, 64 B>"}` | same |
+| Message | Pairing | Resume | Account pairing |
+|---|---|---|---|
+| msg1 (Device→Host) | `{"proto":[1],"name":"<device name>","ua":"<user agent>","tokenHash":"<b64u SHA-256(T)>"}` | `{"proto":[1],"tag":"…"}` | `{"proto":[1],"name":"<device name>","ua":"<user agent>","tokenHash":"<b64u SHA-256(T)>","ticket":"<SRN pairing ticket, §8.5>"}` (`Msg1Account`) |
+| msg2 (Host→Device) | `{"proto":1,"hostVersion":"…","buildId":"…","hostName":"…","caps":[],"hostPk":"<b64u Ed25519 public key, 32 B>","noiseSig":"<b64u Ed25519 signature, 64 B>"}` | same | same |
 
 `SAS = format("%06u", u32be(HKDF(handshakeHash, "codeg-relay/sas", 4)) mod 1000000)`,
 where `handshakeHash` is the Noise `h` after the last handshake message.
@@ -529,9 +631,10 @@ pairing link's `hostId` and that `noiseSig` verifies with `hostPk` over the
 X25519 key the handshake ran against. If either check fails it aborts:
 it closes the connection, shows no SAS and stores nothing. A link that pairs
 one Host's `hostId` with another key therefore fails, even through a relay
-that cooperates with whoever forged it. (In resume the stored `hostNoisePk`
-already authenticates the Host.) The shared vectors cover the signature
-(`noiseBinding`). The binding travels in msg2, which is encrypted, rather
+that cooperates with whoever forged it. An account pairing checks msg2 the
+same way, against the `hostId` it asked to pair with, and aborts likewise.
+(In resume the stored `hostNoisePk` already authenticates the Host.) The
+shared vectors cover the signature (`noiseBinding`). The binding travels in msg2, which is encrypted, rather
 than in the pairing link, so that the QR code does not grow; the vectors
 `noiseBindingInvalid` list msg2 identities a Device must refuse.
 
@@ -552,6 +655,13 @@ than in the pairing link, so that the QR code does not grow; the vectors
    self-hosted relay that relay's origin. `relays` lists only the SpaceRing
    node the Host is connected to and the online self-hosted relays;
    `pair.ok` delivers the full list (§10.3).
+
+   Codeg app: on a phone the Shell also offers the link it was opened with
+   to the Codeg app, as `https://codeg.app/add#d=<b64u(UTF8(JSON))>` with JSON
+   `{"v":2,"link":"<the pairing link>"}`. The app claims that address
+   whatever domain the relay is under, and pairs with `link` as if it had
+   scanned it; Codeg Mobile up to 2.3.0 says the code is damaged or from a
+   newer Codeg, and scans the QR code instead. (`"v":1` there is a direct-access invitation, not a relay's.)
 
    Page binding: when the first label of the page's host name is a
    well-formed hostId (a SpaceRing page origin), the Shell accepts only
@@ -579,6 +689,65 @@ than in the pairing link, so that the QR code does not grow; the vectors
    - Deny or timeout → CTRL `{"t":"pair.denied","reason":"denied"|"timeout"}`, close.
    - The connection drops before `pair.ok` → approval void (a stored row is
      deleted again).
+
+Account pairing. A Device signed in to the SpaceRing account of a Host pairs
+with it without a pairing link, through SpaceRing nodes only. It replaces
+the secret `S` with a pairing ticket (§8.5) and the SAS with the account:
+
+1. The Device lists the account's Hosts from SpaceRing
+   (`GET https://spacering.net/api/client/v1/relay/hosts`, scope
+   `relay:pair`), each with its `host_id`, `host_pk`, `noise_pk`
+   (`hostNoisePk`), `noise_sig` (`noiseSig`) and region, which the Host
+   reported when it fetched its relay token. It refuses an entry unless
+   `hostId(host_pk)` equals `host_id` and `noise_sig` verifies with
+   `host_pk` over `noise_pk` (§9.2). An entry without `noise_pk` is a Host
+   too old for account pairing.
+2. For one attempt the Device draws `T` and an X25519 static key (kept on
+   success) and requests a ticket for the `hostId` and that key's public
+   half (`dpk`).
+3. It connects to the nodes of the Host's region, in the order the Host
+   chooses its own node (§13.2), then those of the other regions, the first
+   at once and the rest 300 ms apart, stopping once one is `accepted`, and
+   sends `account` with the ticket (§5). On each accepted connection it runs
+   `Noise_IK` against `hostNoisePk` (§9.2) with the `Msg1Account` payload,
+   whose `ticket` is the same ticket.
+4. The Host takes account pairings only on links where it sent the
+   `account` cap (§3.1); on any other link it treats `conn.open` of kind
+   `account` as a refused ticket (below). Before it sends msg2, it checks
+   the ticket:
+   - it verifies by §8.5 against its own copy of the JWKS
+     (`https://spacering.net/.well-known/codeg-relay/jwks.json`, fetched
+     every 10 min, at most once a minute on an unknown `kid`, the previous
+     copy kept when a fetch fails), and refuses every ticket while the last
+     successful fetch is more than 7 days old or the copy has no keys;
+   - `sub` equals the account of the SRN relay token of the link that
+     carried this connection, as the link recorded it at its login or its
+     latest accepted `auth.refresh` — not the account the Host is signed in
+     to at the time of the check;
+   - `hid` equals its own hostId;
+   - `dpk` equals the Device's static key that msg1 delivered;
+   - `iat` is not earlier than the start of the Host process, so a restart
+     (which forgets the recorded ids) does not reopen a ticket to replay;
+   - its `jti` is unused: the Host records it atomically, in one in-memory
+     set shared by all its SpaceRing links, until `exp + 60`, and refuses a
+     `jti` the set holds.
+
+   Any failure: the Host closes the data connection with 4401 (reason
+   `bad_ticket`) without sending msg2; it records the `jti` only when every
+   other check passed. The relay passes 4401 to the Device (§4).
+5. The Host sends msg2; the Device checks it as in pairing (§9.2: `hostPk`
+   and `noiseSig` against the `hostId` it asked for) and aborts otherwise.
+6. Approval follows step 5 of pairing, without a SAS: the Host sends CTRL
+   `pair.pending`; the Host user sees that a device of the Host's SpaceRing
+   account, named by msg1's `name`, asks to connect, and allows or denies
+   within 5 minutes. The Host allows at once, without asking, only when its
+   owner turned on the setting that devices of the same SpaceRing account
+   need no confirmation (off by default); otherwise no other rule of the
+   Host lets an account pairing skip the question. Then `pair.ok` and
+   `ready`, or `pair.denied`, exactly as in pairing, and a connection that
+   drops before `pair.ok` voids the approval. The Host stores the device as
+   in pairing (`noise_pk`, new `tag`, `token_hash`); the Device stores the
+   same as after pairing.
 
 ### 9.4 Resume
 
@@ -691,6 +860,8 @@ resume:  handshake done → first transport message is CTRL ready or auth.fail �
 ready:   HTTP_OPEN / WS_OPEN allowed; CTRL presence allowed (D→H)
 ```
 
+An account pairing (§9.3) follows the `pairing` line.
+
 The Host accepts no stream before it sent `ready`; the Device opens none
 before it received `ready`. `PING`, `PONG`, `CREDIT`, `REKEY` are allowed in
 every state after the handshake.
@@ -737,9 +908,11 @@ the nonce counter is not reset.
   asked for it. `set-cookie`, any other `content-encoding` and hop-by-hop
   headers are dropped.
 - Routes that are forbidden through a relay answer 403: relay, device and
-  SRN management, direct-access device management
-  (`/api/direct_devices_*`), web-service token and access settings, SRN
-  account endpoints, `/auth/srn/*`.
+  SRN management, direct-access device management and pairing
+  (`/api/direct_devices_*`, and the Codeg app's token-less
+  `/api/direct/pair`), web-service token and access settings, SRN account
+  endpoints, `/auth/srn/*`. Events of direct-access pairing
+  (`direct-pairing://*`) are not sent to a relayed event socket either.
 - The bridge marks every request it forwards with the Device the tunnel
   belongs to (inside the Host, never taken from a request header). Push
   subscription routes (`/api/push_*`) serve only requests carrying that mark
@@ -931,9 +1104,8 @@ at most once every 60 s, the Device:
 
 1. fetches `GET /__relay/regions` from its own page origin (404, as on
    self-hosted relays: skip);
-2. keeps the node urls that are `https` and whose host ends with its page
-   host minus the first two labels (e.g. page
-   `<hostId>.kr.relay.codeg.app` → `.relay.codeg.app`), at most 64;
+2. keeps the node urls that are `https` origins, under any domain, at most
+   64;
 3. drops the nodes it already tried, puts its page's region first, and tries
    the rest in batches of 4 (300 ms apart within a batch), stopping at the
    first that is `accepted`.
@@ -960,7 +1132,15 @@ The plaintext is UTF-8 JSON of at most 1 KiB:
 
 - `kind`: `turn_complete`, `permission_request`, `question_request`,
   `error`, or `test` (a test push; `conversationId` is not used).
-- `title` and `agent` are left out when the Device chose to hide content.
+- `reason` and `source`, on a `question_request` only: the conversation
+  stopped because what it ran on (`source`, its name) can't be used, and
+  waits for a choice of what to go on with. `reason` is `usage_limit`,
+  `no_balance`, `signed_out`, `key_refused`, `service_down`, `removed`,
+  `turned_off`, `not_in_this_folder` or `other`; a Device words one it does
+  not know as `other`, and one that knows neither field shows an ordinary
+  question.
+- `title`, `agent` and `source` are left out when the Device chose to hide
+  content.
 - The service worker writes the notification text itself, in the Shell's
   language; the Host does not know the Device's language.
 

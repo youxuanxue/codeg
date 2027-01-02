@@ -1,4 +1,4 @@
-import { cleanup, render } from "@testing-library/react"
+import { cleanup, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -50,6 +50,13 @@ vi.mock("@/lib/api", () => {
     }
   )
 })
+vi.mock("@/lib/api/conversation-stop", () => ({
+  getConversationStop: async () => null,
+  listConversationStops: async () => [
+    { conversation_id: 42, phase: "waiting" },
+  ],
+  answerStop: async () => [],
+}))
 vi.mock("@/lib/platform", () => ({
   subscribe: () => Promise.resolve(() => {}),
   onTransportReconnect: () => () => {},
@@ -57,6 +64,8 @@ vi.mock("@/lib/platform", () => ({
 vi.mock("@/contexts/workbench-route-context", () => ({
   useWorkbenchRoute: () => ({ openConversations: vi.fn(), setRoute: vi.fn() }),
 }))
+
+import { WorkbenchTitleAsTab } from "@/components/workbench/workbench-page-title"
 
 import { PersonalAgentPageTitle } from "./personal-agent-page"
 
@@ -139,5 +148,40 @@ describe("the title's capsule", () => {
     draw()
     expect(capsule().textContent).toBe("Nova")
     expect(capsule().getAttribute("aria-busy")).toBe("true")
+  })
+
+  it("says what a reply that can't go on waits for, not that it replies", async () => {
+    store.snapshot = {
+      ...NOVA,
+      status: {
+        engine: "here",
+        segment: { conversation_id: 42 },
+        turn: { batch_id: 5, kind: "delivery" },
+      },
+    }
+    draw()
+    expect(
+      await screen.findByText("Waiting for the usage limit to reset")
+    ).toBeTruthy()
+    expect(screen.queryByText("Replying…")).toBeNull()
+  })
+
+  it("has a frame of its own only where no tab frames it", () => {
+    draw()
+    expect(capsule().className).toContain("border")
+    expect(document.body.textContent).toContain("Idle")
+    cleanup()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <WorkbenchTitleAsTab>
+          <PersonalAgentPageTitle />
+        </WorkbenchTitleAsTab>
+      </NextIntlClientProvider>
+    )
+    expect(capsule().closest("[data-island-tab]")).not.toBeNull()
+    expect(capsule().textContent).toBe("Nova")
+    expect(capsule().className).not.toContain("border")
+    // The tab is its name alone: no status word.
+    expect(document.body.textContent).not.toContain("Idle")
   })
 })

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use codeg_relay_proto::{
-    close, feature, reason, AccessKey, Ctrl, DeviceEntry, HostIdentity, Limits, Region,
+    close, feature, reason, AccessKey, Ctrl, DeviceEntry, HostIdentity, Jwks, Limits, Region,
     DEVICE_RELAYS_MAX,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
@@ -104,6 +104,7 @@ struct FakeLink {
     origin: String,
     /// The access key, for a self-hosted relay.
     key: Option<String>,
+    use_proxy: bool,
     events: UnboundedSender<LinkEvent>,
     calls: Mutex<Vec<Call>>,
     stopped: AtomicBool,
@@ -276,6 +277,7 @@ impl LinkFactory for FakeLinks {
             id: config.id,
             origin: config.origin,
             key,
+            use_proxy: config.use_proxy,
             events,
             calls: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
@@ -295,7 +297,7 @@ struct FakeSrn {
     registered: AtomicUsize,
     /// `false`: getting a token waits until it turns `true` again.
     open: watch::Sender<bool>,
-    /// Every `set_region_api`, in order.
+    /// The `api` origin of every `set_region`, in order.
     apis: Mutex<Vec<Option<String>>>,
 }
 
@@ -377,19 +379,34 @@ impl SrnPort for FakeSrn {
         })
     }
 
-    fn set_region_api(&self, api: Option<String>) {
-        self.apis.lock().unwrap().push(api);
+    fn set_region(&self, region: Option<SelectedRegion>) {
+        self.apis
+            .lock()
+            .unwrap()
+            .push(region.map(|region| region.api));
+    }
+
+    async fn relay_jwks(&self) -> Result<Jwks, String> {
+        Err("no keys in this double".into())
     }
 }
 
 struct FakeProbe {
     answer: Mutex<Result<(), OwnRelayProblem>>,
     probed: AtomicUsize,
+    /// Whether the last check went through the proxy.
+    use_proxy: AtomicBool,
 }
 
 #[async_trait]
 impl OwnRelayProbe for FakeProbe {
-    async fn probe(&self, _origin: &str, _key: &str) -> Result<(), OwnRelayProblem> {
+    async fn probe(
+        &self,
+        _origin: &str,
+        _key: &str,
+        use_proxy: bool,
+    ) -> Result<(), OwnRelayProblem> {
+        self.use_proxy.store(use_proxy, Ordering::SeqCst);
         self.probed.fetch_add(1, Ordering::SeqCst);
         *self.answer.lock().unwrap()
     }
@@ -589,6 +606,7 @@ async fn harness_with_secrets(
     let probe = Arc::new(FakeProbe {
         answer: Mutex::new(Ok(())),
         probed: AtomicUsize::new(0),
+        use_proxy: AtomicBool::new(false),
     });
     let app = Arc::new(FakeApp::default());
     let regions = Arc::new(FixedRegions::new(config));
@@ -639,6 +657,7 @@ impl Harness {
                 noise_pk: random_b64u(32),
                 tag: random_b64u(16),
                 token_hash: random_b64u(32),
+                device_group: None,
             },
         )
         .await
@@ -1574,7 +1593,13 @@ async fn an_approval_waits_for_room_before_it_can_be_allowed() {
     let (_, id) = h.online_relay(1, true).await;
     h.emitted();
 
-    let (approval, decision) = h.runtime.raise_approval("Tablet", "Safari", &id, "123456");
+    let (approval, decision) = h.runtime.raise_approval(
+        "Tablet",
+        "Safari",
+        &id,
+        ApprovalSource::Pair,
+        Some("123456"),
+    );
     let events = h.emitted();
     assert!(events.contains(&RELAY_APPROVAL_REQUESTED_EVENT.to_string()));
     let notes = h.app.notes.lock().unwrap().clone();
@@ -1610,11 +1635,15 @@ async fn a_denied_or_dropped_approval_resolves() {
     let mut h = harness().await;
     let (_, id) = h.online_relay(10, true).await;
 
-    let (denied, decision) = h.runtime.raise_approval("A", "ua", &id, "111111");
+    let (denied, decision) =
+        h.runtime
+            .raise_approval("A", "ua", &id, ApprovalSource::Pair, Some("111111"));
     h.runtime.decide_approval(&denied, false).unwrap();
     assert_eq!(decision.await, Ok(false));
 
-    let (timed_out, decision) = h.runtime.raise_approval("B", "ua", &id, "222222");
+    let (timed_out, decision) =
+        h.runtime
+            .raise_approval("B", "ua", &id, ApprovalSource::Pair, Some("222222"));
     h.emitted();
     h.runtime.drop_approval(&timed_out);
     assert!(decision.await.is_err());
@@ -1625,6 +1654,126 @@ async fn a_denied_or_dropped_approval_resolves() {
 }
 
 #[tokio::test]
+async fn an_account_device_is_asked_for_without_a_code() {
+    let mut h = harness().await;
+    let (_, id) = h.online_relay(10, true).await;
+    h.emitted();
+
+    let (approval, decision) =
+        h.runtime
+            .raise_approval("Pixel", "Chrome", &id, ApprovalSource::Account, None);
+    let listed = h.runtime.list_approvals();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].source, ApprovalSource::Account);
+    assert_eq!(listed[0].sas, None);
+    let notes = h.app.notes.lock().unwrap().clone();
+    assert!(notes[0].1.contains("Pixel") && notes[0].1.contains("SpaceRing account"));
+    assert!(!notes[0].1.contains("Verification code"));
+
+    h.runtime.decide_approval(&approval, true).unwrap();
+    assert_eq!(decision.await, Ok(true));
+    assert!(h.runtime.has_room());
+    h.runtime.note_auto_approved("Pixel", &id);
+    let notes = h.app.notes.lock().unwrap().clone();
+    assert!(notes[1].1.starts_with("Allowed") && notes[1].1.contains("Pixel"));
+}
+
+#[tokio::test]
+async fn relays_are_reached_through_the_proxy_unless_the_person_says_directly() {
+    let h = harness().await;
+    assert!(h.runtime.status().use_proxy);
+    let (endpoint, own) = h.online_relay(10, true).await;
+    let srn = h.srn_online("cn").await;
+    let device = h.add_device("Phone").await;
+    let (_, tunnel) = h.ready_tunnel(&own, device.id);
+    let first = h.links.latest(&own);
+    assert!(first.use_proxy && srn.use_proxy);
+
+    // The same choice again changes nothing.
+    assert!(h.runtime.set_use_proxy(true).await.unwrap().use_proxy);
+    assert_eq!(h.links.count(&own), 1);
+    assert!(!first.stopped() && tunnel.closed().is_none());
+
+    // Directly: every relay reconnects that way at once.
+    let status = h.runtime.set_use_proxy(false).await.unwrap();
+    assert!(!status.use_proxy);
+    assert!(first.stopped() && srn.stopped());
+    assert!(tunnel.closed().is_some());
+    assert_eq!(h.links.count(&own), 2);
+    assert!(!h.links.latest(&own).use_proxy);
+    wait_until("the SpaceRing link", || h.links.count(SRN_LINK_ID) == 2).await;
+    assert!(!h.links.latest(SRN_LINK_ID).use_proxy);
+
+    // So do the check of a new relay and the latency probes.
+    let link = AccessKey::generate().relay_link("https://relay.two");
+    h.probe.use_proxy.store(true, Ordering::SeqCst);
+    let added = h.runtime.add_own(&link, None).await.unwrap();
+    assert!(!h.probe.use_proxy.load(Ordering::SeqCst));
+    assert!(!h.links.latest(&added.id).use_proxy);
+    h.runtime.measure_srn_regions().await.unwrap();
+    assert_eq!(*h.regions.measured_proxy.lock().unwrap(), vec![false]);
+
+    // Kept: a relay switched off and on again is still reached directly.
+    h.runtime.update_own(&own, None, Some(false)).await.unwrap();
+    h.switch_on(&own_link_id(endpoint)).await;
+    assert!(!h.links.latest(&own).use_proxy);
+}
+
+#[tokio::test]
+async fn a_secret_handed_to_a_phone_survives_its_relay_reconnecting() {
+    let h = harness().await;
+    let (_, own) = h.online_relay(10, true).await;
+    // No dialog open: armed for this phone alone.
+    h.runtime.bind_pairing("phone-key", "group").unwrap();
+    let gate = h.links.latest(&own).arms().pop().expect("armed");
+
+    h.runtime.set_use_proxy(false).await.unwrap();
+    let link = h.links.latest(&own);
+    assert!(link.arms().is_empty(), "a new link, not online yet");
+    link.online(10, true);
+    wait_until("armed again", || link.arms().last() == Some(&gate)).await;
+    assert!(h.runtime.status().pairing.is_none(), "shown to nobody");
+}
+
+#[tokio::test]
+async fn a_latency_measurement_goes_the_way_chosen_when_its_turn_comes() {
+    let h = harness().await;
+    let running = h.runtime.measuring.lock().await;
+    h.runtime.set_use_proxy(false).await.unwrap();
+    let queued = tokio::spawn({
+        let runtime = h.runtime.clone();
+        async move { runtime.measure_srn_regions().await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.runtime.set_use_proxy(true).await.unwrap();
+    drop(running);
+    queued.await.unwrap().unwrap();
+    assert_eq!(*h.regions.measured_proxy.lock().unwrap(), vec![true]);
+}
+
+#[tokio::test]
+async fn a_region_switch_cut_short_by_the_proxy_choice_counts_as_failed() {
+    let h = harness().await;
+    h.srn_online("cn").await;
+    h.runtime.set_srn_region("jp").await.unwrap();
+    let region = h.runtime.set_use_proxy(false).await.unwrap().srn_region;
+    assert_eq!(region.selected.as_deref(), Some("cn"));
+    assert!(region.switching.is_none());
+    let last = region.last_switch.expect("a switch result");
+    assert!(!last.ok && last.to == "jp");
+}
+
+#[tokio::test]
+async fn account_devices_are_asked_for_until_the_person_says_otherwise() {
+    let h = harness().await;
+    assert!(!h.runtime.srn_account_auto_approve().await.unwrap());
+    assert!(h.runtime.set_srn_account_auto_approve(true).await.unwrap());
+    assert!(h.runtime.srn_account_auto_approve().await.unwrap());
+    assert!(!h.runtime.set_srn_account_auto_approve(false).await.unwrap());
+    assert!(!h.runtime.srn_account_auto_approve().await.unwrap());
+}
+
+#[tokio::test]
 async fn turning_relay_access_off_ends_tunnels_and_approvals() {
     let h = harness().await;
     let (_, id) = h.online_relay(10, true).await;
@@ -1632,7 +1781,9 @@ async fn turning_relay_access_off_ends_tunnels_and_approvals() {
     let generation = h.generation(&id);
     let (_, tunnel) = h.ready_tunnel(&id, device.id);
     h.runtime.start_pairing("dialog").unwrap();
-    let (_, decision) = h.runtime.raise_approval("Tablet", "ua", &id, "123456");
+    let (_, decision) =
+        h.runtime
+            .raise_approval("Tablet", "ua", &id, ApprovalSource::Pair, Some("123456"));
 
     // Its only relay switched off.
     h.runtime.update_own(&id, None, Some(false)).await.unwrap();

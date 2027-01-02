@@ -26,7 +26,15 @@ pub(crate) fn hash_pi_native_dir_into(hasher: &mut impl Digest, pi_dir: &Path) {
         match fs::read(pi_dir.join(file)) {
             Ok(raw) => {
                 hasher.update([1u8]);
-                hasher.update(raw);
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if let Ok(canonical) = serde_json::to_vec(&value) {
+                        hasher.update(canonical);
+                    } else {
+                        hasher.update(raw);
+                    }
+                } else {
+                    hasher.update(raw);
+                }
             }
             Err(_) => hasher.update([0u8]),
         }

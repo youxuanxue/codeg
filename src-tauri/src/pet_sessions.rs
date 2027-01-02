@@ -37,7 +37,7 @@ pub const PET_SESSIONS_EVENT: &str = "pet://sessions";
 /// ACP events that can change the active-session set (membership, status, or a
 /// pending permission). High-volume content/tool/thinking deltas are ignored
 /// so the aggregator only wakes on lifecycle transitions.
-fn is_sessions_relevant(payload: &AcpEvent) -> bool {
+pub(crate) fn is_sessions_relevant(payload: &AcpEvent) -> bool {
     matches!(
         payload,
         AcpEvent::StatusChanged { .. }
@@ -50,6 +50,7 @@ fn is_sessions_relevant(payload: &AcpEvent) -> bool {
             | AcpEvent::PlanApprovalRequest { .. }
             | AcpEvent::PlanApprovalResolved { .. }
             | AcpEvent::TurnComplete { .. }
+            | AcpEvent::AgentsAtWork { .. }
             | AcpEvent::ConversationLinked { .. }
             | AcpEvent::ConversationStatusChanged { .. }
     )
@@ -174,6 +175,8 @@ mod tests {
             },
             AcpEvent::TurnComplete {
                 origin: Default::default(),
+                agents_at_work: false,
+                failure: None,
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -205,8 +208,8 @@ mod tests {
     #[test]
     fn relevant_filter_ignores_high_volume_events() {
         let ignored = [
-            AcpEvent::ContentDelta { text: "x".into(), parent_tool_use_id: None },
-            AcpEvent::Thinking { text: "x".into(), parent_tool_use_id: None },
+            AcpEvent::ContentDelta { text: "x".into(), parent_tool_use_id: None, message_id: None },
+            AcpEvent::Thinking { text: "x".into(), parent_tool_use_id: None, message_id: None },
             AcpEvent::UsageUpdate { used: 1, size: 1 },
         ];
         for ev in &ignored {

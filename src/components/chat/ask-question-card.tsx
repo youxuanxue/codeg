@@ -1,12 +1,10 @@
 "use client"
 
-import { useMemo, useRef, useState } from "react"
+import { useCallback, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   Check,
-  ChevronDown,
   ChevronRight,
-  ChevronUp,
   Loader2,
   MessageCircleQuestionMark,
 } from "lucide-react"
@@ -18,12 +16,45 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { cn } from "@/lib/utils"
+import {
+  BlockingCardCollapseButton,
+  useBlockingCardCollapse,
+} from "@/components/chat/blocking-card-collapse"
+import type { RequestResponder } from "@/components/chat/permission-dialog"
 import { splitRecommended } from "@/lib/ask-question"
+import {
+  questionRequestAnswer,
+  questionStateOf,
+  type QuestionRequest,
+} from "@/lib/permission-request"
 import type {
   PendingQuestionState,
   QuestionAnswer,
   QuestionSpec,
 } from "@/lib/types"
+
+/**
+ * An open question request as the multiple-choice card: the set is the
+ * request's, a submission answers it (`answers`, a typed "Other" among the
+ * labels) and Skip declines it. The card stays disabled once an answer went
+ * through, until the request is resolved or withdrawn and the card goes.
+ */
+export function QuestionRequestCard({
+  request,
+  onRespond,
+}: {
+  request: QuestionRequest
+  onRespond: RequestResponder
+}) {
+  const question = useMemo(() => questionStateOf(request), [request])
+  const onAnswer = useCallback(
+    async (_questionId: string, answer: QuestionAnswer) => {
+      await onRespond(questionRequestAnswer(answer))
+    },
+    [onRespond]
+  )
+  return <AskQuestionCard question={question} onAnswer={onAnswer} />
+}
 
 interface AskQuestionCardProps {
   /** The awaiting-answer question set. The shell renders this card only when a
@@ -110,9 +141,16 @@ export function AskQuestionCard({
 
   // Panel-presence state (live card only): shrink the card to its header row
   // so a long set stops squeezing the message list, while the question stays
-  // pending and visible. Reset alongside the rest whenever a different set
-  // renders into this instance — see the swap guard below.
-  const [collapsed, setCollapsed] = useState(false)
+  // pending and visible. Shared with the other blocking cards: open again
+  // whenever a different set renders into this instance (a replacement set is
+  // a NEW blocking request; left collapsed it renders as the same header row
+  // the user already dismissed from view — identical title, and an
+  // identically-sized set even shows the same counter — so they could miss it
+  // and leave the agent stalled), and held open while an answer is out.
+  const collapse = useBlockingCardCollapse(question.question_id, {
+    locked: submitting,
+  })
+  const { collapsed } = collapse
 
   // How many questions are answered — drives the progress bar, the counter, and
   // the submit gate (every question must be answered).
@@ -144,12 +182,7 @@ export function AskQuestionCard({
     setActiveId(questions[0]?.id ?? "")
     setSubmitting(false)
     setError(false)
-    // Collapsed too, and this one is not housekeeping. A replacement set is a
-    // NEW blocking request; left collapsed it renders as the same header row
-    // the user already dismissed from view — identical title, and an
-    // identically-sized set even shows the same counter — so they can miss it
-    // entirely and leave the agent stalled.
-    setCollapsed(false)
+    // The fold resets on its own (`useBlockingCardCollapse` keys it by set).
     // `inFlight` is intentionally not reset here — refs must not be written
     // during render. `run` clears it whenever the round-trip resolves (both the
     // success and failure paths), so it is already idle by the time a replacement
@@ -232,9 +265,9 @@ export function AskQuestionCard({
   }
 
   // Run an answer/skip round-trip, holding the card in an in-flight state until
-  // it resolves. On success the backend's `question_resolved` clears
-  // `pendingAskQuestion`, which unmounts this card — so we intentionally stay
-  // disabled rather than flash the controls back on. On failure we re-enable and
+  // it resolves. On success the request resolves and leaves the open
+  // requests, which unmounts this card — so we intentionally stay disabled
+  // rather than flash the controls back on. On failure we re-enable and
   // surface a retryable error instead of swallowing it.
   const run = async (answer: QuestionAnswer) => {
     if (inFlight.current) return
@@ -255,7 +288,7 @@ export function AskQuestionCard({
       // Collapsing mid-flight hides the footer, and with it the retry and the
       // error line — a failed answer to a still-blocking question would be
       // silent. Come back out so the failure is where the user can see it.
-      setCollapsed(false)
+      collapse.expand()
     }
   }
 
@@ -472,6 +505,7 @@ export function AskQuestionCard({
     <div
       role="group"
       aria-label={title ?? t("title")}
+      data-decor-part="notice"
       className={cn(
         "mb-2 flex max-h-[88svh] flex-col overflow-hidden rounded-xl border border-primary/30 bg-card ws-msg-card",
         readOnly ? "shadow-sm" : "shadow-lg"
@@ -517,121 +551,122 @@ export function AskQuestionCard({
               expand/collapse capsule (`AskQuestionResultCard`), so a second
               chevron here would fight it. */}
           {!readOnly && (
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              className="shrink-0 self-center"
-              aria-label={collapsed ? t("expand") : t("collapse")}
-              aria-expanded={!collapsed}
-              title={collapsed ? t("expand") : t("collapse")}
-              onClick={() => setCollapsed((v) => !v)}
-            >
-              {collapsed ? (
-                <ChevronUp className="size-3.5" />
-              ) : (
-                <ChevronDown className="size-3.5" />
-              )}
-            </Button>
+            <BlockingCardCollapseButton
+              collapse={collapse}
+              expandLabel={t("expand")}
+              collapseLabel={t("collapse")}
+            />
           )}
         </div>
 
-        {!collapsed &&
-          (isMulti ? (
-            <Tabs
-              value={activeId}
-              onValueChange={setActiveId}
-              className="flex min-h-0 flex-col gap-2"
-            >
-              <TabsList className="w-full shrink-0">
-                {questions.map((q, i) => {
-                  const done = isAnswered(state[q.id])
-                  return (
-                    <TabsTrigger
-                      key={q.id}
-                      value={q.id}
-                      disabled={submitting}
-                      data-answered={done ? "true" : "false"}
-                      className="min-w-0 gap-1.5 data-[state=active]:bg-background data-[state=active]:shadow-sm data-[answered=true]:text-primary"
-                    >
-                      {done ? (
-                        <Check className="size-3.5 shrink-0 text-primary" />
-                      ) : (
-                        <span className="flex size-4 shrink-0 items-center justify-center rounded-full border border-current text-3xs leading-none">
-                          {i + 1}
-                        </span>
-                      )}
-                      <span className="truncate">{q.header}</span>
-                    </TabsTrigger>
-                  )
-                })}
-              </TabsList>
-              {questions.map((q) => (
-                <TabsContent
-                  key={q.id}
-                  value={q.id}
-                  style={{ height: bodyHeight }}
-                  className="mt-0 flex-none space-y-2.5 overflow-y-auto pr-1"
-                >
-                  {questionHeading(q)}
-                  {renderOptions(q)}
-                </TabsContent>
-              ))}
-            </Tabs>
-          ) : (
-            <div className="min-h-0 space-y-2.5 overflow-y-auto pr-1">
-              {questions.map((q) => (
-                <div key={q.id} className="space-y-2.5">
-                  {questionHeading(q)}
-                  {renderOptions(q)}
-                </div>
-              ))}
-            </div>
-          ))}
-
-        {/* Footer — dropped in the read-only/answered view and while collapsed */}
-        {!readOnly && !collapsed && (
-          <div className="flex shrink-0 items-center gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={skip}
-              disabled={submitting}
-            >
-              {t("skip")}
-            </Button>
-            <div className="ml-auto flex items-center gap-2">
-              {error && (
-                <span role="alert" className="text-xs text-destructive">
-                  {t("submitError")}
-                </span>
-              )}
-              {isMulti && nextId && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setActiveId(nextId)}
-                  disabled={submitting}
-                >
-                  {t("next")}
-                  <ChevronRight className="ml-1 size-3.5" />
-                </Button>
-              )}
-              <Button
-                size="sm"
-                disabled={!complete || submitting}
-                onClick={submit}
+        {/* What the collapse button folds — the body and the footer — and
+            what its `aria-controls` names. Folded, it is left empty and
+            hidden: the questions and the footer unmount, the header stays. */}
+        <div
+          id={collapse.bodyId}
+          hidden={collapsed}
+          className="flex min-h-0 flex-col gap-3"
+        >
+          {!collapsed &&
+            (isMulti ? (
+              <Tabs
+                value={activeId}
+                onValueChange={setActiveId}
+                className="flex min-h-0 flex-col gap-2"
               >
-                {submitting && (
-                  <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                )}
-                {t("submit")}
-                {isMulti && (
-                  <span className="ml-1 tabular-nums">{`(${answeredCount})`}</span>
-                )}
+                <TabsList className="w-full shrink-0">
+                  {questions.map((q, i) => {
+                    const done = isAnswered(state[q.id])
+                    return (
+                      <TabsTrigger
+                        key={q.id}
+                        value={q.id}
+                        disabled={submitting}
+                        data-answered={done ? "true" : "false"}
+                        className="min-w-0 gap-1.5 data-[state=active]:bg-background data-[state=active]:shadow-sm data-[answered=true]:text-primary"
+                      >
+                        {done ? (
+                          <Check className="size-3.5 shrink-0 text-primary" />
+                        ) : (
+                          <span className="flex size-4 shrink-0 items-center justify-center rounded-4xl border border-current text-3xs leading-none">
+                            {i + 1}
+                          </span>
+                        )}
+                        <span className="truncate">
+                          {q.header || q.question}
+                        </span>
+                      </TabsTrigger>
+                    )
+                  })}
+                </TabsList>
+                {questions.map((q) => (
+                  <TabsContent
+                    key={q.id}
+                    value={q.id}
+                    style={{ height: bodyHeight }}
+                    className="mt-0 flex-none space-y-2.5 overflow-y-auto pr-1"
+                  >
+                    {questionHeading(q)}
+                    {renderOptions(q)}
+                  </TabsContent>
+                ))}
+              </Tabs>
+            ) : (
+              <div className="min-h-0 space-y-2.5 overflow-y-auto pr-1">
+                {questions.map((q) => (
+                  <div key={q.id} className="space-y-2.5">
+                    {questionHeading(q)}
+                    {renderOptions(q)}
+                  </div>
+                ))}
+              </div>
+            ))}
+
+          {/* Footer — dropped in the read-only/answered view and while collapsed */}
+          {!readOnly && !collapsed && (
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={skip}
+                disabled={submitting}
+              >
+                {t("skip")}
               </Button>
+              <div className="ml-auto flex items-center gap-2">
+                {error && (
+                  <span role="alert" className="text-xs text-destructive">
+                    {t("submitError")}
+                  </span>
+                )}
+                {isMulti && nextId && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setActiveId(nextId)}
+                    disabled={submitting}
+                  >
+                    {t("next")}
+                    <ChevronRight className="ml-1 size-3.5" />
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  disabled={!complete || submitting}
+                  onClick={submit}
+                >
+                  {submitting && (
+                    <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                  )}
+                  {t("submit")}
+                  {isMulti && (
+                    <span className="ml-1 tabular-nums">{`(${answeredCount})`}</span>
+                  )}
+                </Button>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   )

@@ -38,6 +38,7 @@ import {
   browserStop,
 } from "@/lib/browser/browser-api"
 import {
+  toErrorMessage,
   toLocalizedErrorMessage,
   type AppErrorTranslator,
 } from "@/lib/app-error"
@@ -272,7 +273,7 @@ export function BrowserToolbar({
       // exactly as it was in either case.
       () => clearBrowserAgentActivity(tab.id, asOf),
       (error: unknown) => {
-        toast.error(t("invalidUrl"), { description: String(error) })
+        toast.error(t("invalidUrl"), { description: toErrorMessage(error) })
       }
     )
   }
@@ -360,7 +361,7 @@ export function BrowserToolbar({
           // `backdrop-blur-sm` for the same reason the strip's buttons are —
           // over a workspace background image a flat tint reads as a muddy
           // patch, a blurred one as frosted glass.
-          "mx-1 flex h-7 min-w-0 flex-1 items-center gap-0.5 rounded-full border border-border/60 bg-muted/50 px-0.5 backdrop-blur-sm",
+          "mx-1 flex h-7 min-w-0 flex-1 items-center gap-0.5 rounded-4xl border border-border/60 bg-muted/50 px-0.5 backdrop-blur-sm",
           "focus-within:border-ring/50 focus-within:ring-2 focus-within:ring-ring/20"
         )}
       >

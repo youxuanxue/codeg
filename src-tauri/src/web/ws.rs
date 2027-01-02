@@ -8,17 +8,17 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use super::auth::{unauthorized, AuthKind};
 use super::direct_devices::{DeviceConnection, DirectDevices};
-use super::event_bridge::{emit_event, EventEmitter};
+use super::event_bridge::{emit_event, EventEmitter, WebEvent};
 use super::relay_guard::RequestChannel;
 use super::shutdown::ShutdownSignal;
 use super::ws_attach::{self, ClientMsg, DetachReason, ServerMsg, OUTBOUND_CAPACITY};
 use crate::app_state::AppState;
-use crate::logging::throttle::{LagLogThrottle, LAG_LOG_WINDOW};
+use crate::driver::shell::AGENT_EVENT_CHANNEL;
 
 /// Announces a change in the number of direct-access browsers (live event
 /// sockets on the web service, relay tunnels not counted). Payload:
@@ -30,15 +30,57 @@ pub const WEB_SERVICE_CLIENTS_CHANGED_EVENT: &str = "web-service://clients-chang
 /// approval carries the code the person at this computer compares, and the
 /// new device's name and user agent: a device paired over a relay does not
 /// decide approvals (the `relay_*` routes are refused through a relay), so
-/// it has no business seeing them. Prefixes of event names.
-const RELAY_HIDDEN_EVENTS: &[&str] = &["relay://approval-"];
+/// it has no business seeing them. Nor the direct-access pairing: its code
+/// lets a device ask to come in, and its approvals are the same business.
+/// Prefixes of event names.
+const RELAY_HIDDEN_EVENTS: &[&str] = &["relay://approval-", "direct-pairing://"];
 
-/// Whether `event` is kept from a socket that came in through `channel`.
-fn hidden_from(channel: RequestChannel, event: &str) -> bool {
-    channel == RequestChannel::Relay
-        && RELAY_HIDDEN_EVENTS
-            .iter()
-            .any(|prefix| event.starts_with(prefix))
+/// Events a direct-access device's own socket is not sent: the direct-access
+/// pairing code, which lets another device ask to come in. The approvals are
+/// sent, as the relay's are: a browser signed in as a device shows them, and
+/// answering one takes the shared token (`direct_devices_decide_approval`).
+const DEVICE_HIDDEN_EVENTS: &[&str] = &["direct-pairing://code"];
+
+/// Whether `event` is kept from a socket that came in through `channel`
+/// (`device`: signed in with a direct-access device's own token).
+fn hidden_from(channel: RequestChannel, device: bool, event: &str) -> bool {
+    let hidden: &[&str] = if channel == RequestChannel::Relay {
+        RELAY_HIDDEN_EVENTS
+    } else if device {
+        DEVICE_HIDDEN_EVENTS
+    } else {
+        &[]
+    };
+    hidden.iter().any(|prefix| event.starts_with(prefix))
+}
+
+/// The transcript events a client reads of connections it is not attached to:
+/// a request of a sub-agent nobody opened marks its conversation's row and is
+/// announced, and an agent may ask something as it starts, before the client
+/// that started it is attached. What other clients' connections ask, a client
+/// leaves alone. Everything else goes to the sockets attached to the connection.
+const UNATTACHED_AGENT_EVENTS: &[&str] =
+    &["request.open", "request.resolved", "request.withdrawn"];
+
+/// Whether `event` is a piece of a transcript this socket is not showing: a
+/// client shows a connection's transcript only while attached to it, and
+/// loads the snapshot again once the attach is answered, so what is held
+/// back before that leaves no gap.
+fn is_unshown_transcript(
+    event: &WebEvent,
+    subscriptions: &HashMap<String, ActiveSubscription>,
+) -> bool {
+    if event.channel != AGENT_EVENT_CHANNEL {
+        return false;
+    }
+    let field = |name: &str| event.payload.get(name).and_then(|value| value.as_str());
+    if field("type").is_some_and(|kind| UNATTACHED_AGENT_EVENTS.contains(&kind)) {
+        return false;
+    }
+    let connection = field("connection_id");
+    !subscriptions
+        .values()
+        .any(|sub| Some(sub.connection_id.as_str()) == connection)
 }
 
 /// How many browsers are connected through direct access.
@@ -103,6 +145,8 @@ fn announce_direct_clients(emitter: &EventEmitter, online: usize) {
 /// accidentally remove the fresh handle. See the `cleanup_tx` comment in
 /// `handle_ws_connection` for full rationale.
 struct ActiveSubscription {
+    /// The connection attached to.
+    connection_id: String,
     handle: JoinHandle<()>,
     epoch: u64,
 }
@@ -246,10 +290,12 @@ async fn handle_ws_connection(
         }
     }
 
-    // Throttles the per-connection global-firehose lag WARN so a slow client
-    // reading behind a steady side-channel stream can't trickle near-duplicate
-    // lines. Task-local: one instance per WS connection.
-    let mut lag_throttle = LagLogThrottle::new(LAG_LOG_WINDOW);
+    // What this socket is not to see of the global broadcast.
+    let is_device = device.is_some();
+    let kept_back = |event: &WebEvent, subscriptions: &HashMap<String, ActiveSubscription>| {
+        hidden_from(channel, is_device, &event.channel)
+            || is_unshown_transcript(event, subscriptions)
+    };
 
     loop {
         tokio::select! {
@@ -292,6 +338,27 @@ async fn handle_ws_connection(
             // signal a no-op.
             cleanup = cleanup_rx.recv() => {
                 if let Some((sub_id, signal_epoch)) = cleanup {
+                    // A connection that ended may have its last words waiting
+                    // in the broadcast: they go out while it still counts as
+                    // attached.
+                    let mut sent = true;
+                    for _ in 0..global_rx.len() {
+                        sent = match global_rx.try_recv() {
+                            Ok(event) if kept_back(&event, &subscriptions) => true,
+                            Ok(event) => send_event(&mut socket, &event).await,
+                            Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                                close_lagged(&mut socket, missed).await;
+                                false
+                            }
+                            Err(_) => break,
+                        };
+                        if !sent {
+                            break;
+                        }
+                    }
+                    if !sent {
+                        break;
+                    }
                     apply_cleanup_signal(&mut subscriptions, &sub_id, signal_epoch);
                 }
             }
@@ -323,28 +390,17 @@ async fn handle_ws_connection(
             // protocol's `ServerMsg`).
             result = global_rx.recv() => {
                 match result {
-                    Ok(event) if hidden_from(channel, &event.channel) => {}
+                    Ok(event) if kept_back(&event, &subscriptions) => {}
                     Ok(event) => {
-                        if let Ok(msg) = serde_json::to_string(&event) {
-                            if socket.send(Message::Text(msg.into())).await.is_err() {
-                                break;
-                            }
+                        if !send_event(&mut socket, &event).await {
+                            break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        if let Some(s) = lag_throttle.record(n) {
-                            tracing::warn!(
-                                "[WS][WARN] global receiver lagged: skipped {} events across \
-                                 {} occurrence(s) in the last {}s",
-                                s.dropped,
-                                s.occurrences,
-                                LAG_LOG_WINDOW.as_secs()
-                            );
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        close_lagged(&mut socket, missed).await;
                         break;
                     }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
 
@@ -386,6 +442,22 @@ async fn handle_ws_connection(
     }
 }
 
+/// Send one broadcast event; `false` once the socket is gone.
+async fn send_event(socket: &mut WebSocket, event: &WebEvent) -> bool {
+    match serde_json::to_string(event) {
+        Ok(text) => socket.send(Message::Text(text.into())).await.is_ok(),
+        Err(_) => true,
+    }
+}
+
+/// Close a socket too slow for the broadcast: `missed` events are gone for
+/// it, and nothing would tell the client which. It reconnects and reads its
+/// lists and transcripts again, as after any drop.
+async fn close_lagged(socket: &mut WebSocket, missed: u64) {
+    tracing::warn!("[WS][WARN] a socket fell {missed} events behind; closing it to resync");
+    let _ = socket.send(Message::Close(None)).await;
+}
+
 async fn handle_client_msg(
     msg: ClientMsg,
     state: &Arc<AppState>,
@@ -399,6 +471,7 @@ async fn handle_client_msg(
             subscription_id,
             connection_id,
             since_seq,
+            reads_transcript,
         } => {
             // Re-attach with the same subscription_id replaces the prior
             // forwarder. Abort the old one first so its receiver drops
@@ -407,11 +480,24 @@ async fn handle_client_msg(
                 old.handle.abort();
             }
 
+            if !reads_transcript {
+                let refusal = ws_attach::refuse_old_client(
+                    &state.connection_manager,
+                    &subscription_id,
+                    &connection_id,
+                )
+                .await;
+                if let Some(msg) = refusal {
+                    let _ = outbound_tx.send(msg).await;
+                    return;
+                }
+            }
+
             match ws_attach::handle_attach(
                 &state.connection_manager,
                 state.acp_event_bus.metrics(),
                 subscription_id.clone(),
-                connection_id,
+                connection_id.clone(),
                 since_seq,
             )
             .await
@@ -438,7 +524,14 @@ async fn handle_client_msg(
                         outbound_tx.clone(),
                         cleanup_tx.clone(),
                     );
-                    subscriptions.insert(subscription_id, ActiveSubscription { handle, epoch });
+                    subscriptions.insert(
+                        subscription_id,
+                        ActiveSubscription {
+                            connection_id,
+                            handle,
+                            epoch,
+                        },
+                    );
                 }
                 Err(reason) => {
                     let _ = outbound_tx
@@ -495,11 +588,36 @@ mod tests {
             RELAY_DEVICES_CHANGED_EVENT, RELAY_STATUS_CHANGED_EVENT,
         };
         for event in [RELAY_APPROVAL_REQUESTED_EVENT, RELAY_APPROVAL_RESOLVED_EVENT] {
-            assert!(hidden_from(RequestChannel::Relay, event), "{event}");
-            assert!(!hidden_from(RequestChannel::Direct, event), "{event}");
+            assert!(hidden_from(RequestChannel::Relay, false, event), "{event}");
+            assert!(!hidden_from(RequestChannel::Direct, false, event), "{event}");
         }
         for event in [RELAY_STATUS_CHANGED_EVENT, RELAY_DEVICES_CHANGED_EVENT] {
-            assert!(!hidden_from(RequestChannel::Relay, event), "{event}");
+            assert!(!hidden_from(RequestChannel::Relay, false, event), "{event}");
+        }
+        use crate::web::direct_pairing::{
+            DIRECT_APPROVAL_REQUESTED_EVENT, DIRECT_APPROVAL_RESOLVED_EVENT,
+            DIRECT_PAIRING_CODE_EVENT,
+        };
+        for event in [
+            DIRECT_PAIRING_CODE_EVENT,
+            DIRECT_APPROVAL_REQUESTED_EVENT,
+            DIRECT_APPROVAL_RESOLVED_EVENT,
+        ] {
+            assert!(hidden_from(RequestChannel::Relay, false, event), "{event}");
+            assert!(!hidden_from(RequestChannel::Direct, false, event), "{event}");
+        }
+        // A direct-access device is not sent the code that lets a device ask
+        // in; it is sent the approvals (answering one takes the token).
+        assert!(hidden_from(
+            RequestChannel::Direct,
+            true,
+            DIRECT_PAIRING_CODE_EVENT
+        ));
+        for event in [
+            DIRECT_APPROVAL_REQUESTED_EVENT,
+            DIRECT_APPROVAL_RESOLVED_EVENT,
+        ] {
+            assert!(!hidden_from(RequestChannel::Direct, true, event), "{event}");
         }
     }
 
@@ -516,7 +634,11 @@ mod tests {
             // Park forever; aborted by cleanup paths or dropped at test end.
             std::future::pending::<()>().await;
         });
-        ActiveSubscription { handle, epoch }
+        ActiveSubscription {
+            connection_id: "conn".into(),
+            handle,
+            epoch,
+        }
     }
 
     #[tokio::test]
@@ -602,9 +724,15 @@ mod tests {
         assert!(ready.contains(WS_READY_CHANNEL), "{ready}");
         assert!(registry.is_online(device.id));
 
-        direct_devices_remove_core(&state.db.conn, registry, AuthKind::DesktopApp, device.id)
-            .await
-            .unwrap();
+        direct_devices_remove_core(
+            &state.db.conn,
+            registry,
+            None,
+            AuthKind::DesktopApp,
+            device.id,
+        )
+        .await
+        .unwrap();
         let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let axum_test::WsMessage::Close(_) = socket.receive_message().await {

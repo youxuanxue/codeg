@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react"
+import { act, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -57,6 +57,12 @@ vi.mock("@/components/automations/use-agent-options", () => ({
   }),
 }))
 
+type InterceptSend = (send: () => void) => boolean
+const composer = vi.hoisted(() => ({
+  onDictation: undefined as
+    | ((interceptSend: InterceptSend | null) => void)
+    | undefined,
+}))
 // The real composer is a Tiptap editor; the editor dialog only reads text and
 // prompt blocks back off its handle.
 vi.mock("./task-message-composer", async () => {
@@ -65,6 +71,7 @@ vi.mock("./task-message-composer", async () => {
     defaultText?: string
     ariaLabel?: string
     onChange?: (text: string) => void
+    onDictation?: (interceptSend: InterceptSend | null) => void
   }
   return {
     TaskMessageComposer: forwardRef(function Stub(
@@ -72,6 +79,7 @@ vi.mock("./task-message-composer", async () => {
       ref: React.Ref<unknown>
     ) {
       const [text, setText] = useState(props.defaultText ?? "")
+      composer.onDictation = props.onDictation
       useImperativeHandle(
         ref,
         () => ({
@@ -327,5 +335,32 @@ describe("TaskEditorDialog base branch", () => {
     expect(
       screen.queryByRole("button", { name: "Base branch" })
     ).not.toBeInTheDocument()
+  })
+})
+
+describe("TaskEditorDialog voice input", () => {
+  it("saves with the dictated text once it is in", async () => {
+    const user = userEvent.setup()
+    const pending: (() => void)[] = []
+    const onSubmit = renderEditor()
+    await user.type(screen.getByLabelText("Title"), "Polish the feature")
+    act(() =>
+      composer.onDictation?.((send) => {
+        pending.push(send)
+        return true
+      })
+    )
+    const save = screen.getByRole("button", { name: "Save" })
+    await waitFor(() => expect(save).toBeEnabled())
+    await user.click(save)
+    // Not refused for its empty description: that is still to come.
+    expect(pending).toHaveLength(1)
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    await user.type(screen.getByLabelText("Task description"), "do it")
+    await act(async () => pending[0]())
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit.mock.calls[0][0].config.display_text).toBe("do it")
   })
 })

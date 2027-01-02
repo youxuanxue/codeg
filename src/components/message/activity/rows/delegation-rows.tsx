@@ -1,6 +1,6 @@
 "use client"
 
-import { memo, useCallback, useMemo, useState, type ReactNode } from "react"
+import { memo, useMemo, useState, type ReactNode } from "react"
 import { useTranslations } from "next-intl"
 import { ActivityIcon, BanIcon, RotateCcwIcon } from "lucide-react"
 
@@ -34,19 +34,14 @@ import {
   type DelegationTaskRow,
 } from "@/lib/delegation-status"
 import { cn } from "@/lib/utils"
+import { ShimmerText } from "@/components/ui/shimmer-text"
 import { useActivityRender } from "../activity-context"
-import { ActivityRow } from "../activity-row"
+import { ActivityMembers, ActivityRow, useGroupPlace } from "../activity-row"
 import { DetailBox } from "../detail-box"
 import { useDisclosure } from "../disclosure-store"
 import { ProgressLine } from "../progress-line"
-import { RailIcon } from "../rail-icon"
+import { RailDot, RailIcon } from "../rail-icon"
 import { useStatusText } from "../step-visuals"
-import { useChildProgress } from "../use-child-progress"
-import {
-  formatClock,
-  LIVE_CLOCK_AFTER_MS,
-  useLiveElapsed,
-} from "../use-live-elapsed"
 import type { ToolStep } from "./explore-rows"
 import { GenericRow } from "./generic-row"
 
@@ -65,24 +60,22 @@ function useLatestTaskRow(
 }
 
 /**
- * One delegation, start to finish: `Codex  #14be49e7  Update the stale
- * snapshot…  done · 1m 34s` — the task it was handed on the title line — and,
- * once it reports back, the first line of its result beside "Open
- * conversation ↗" (usable while it still runs; until it has something to
- * show, a skeleton holds that line). The panel holds the whole task, when the
- * title line cuts it short. The agent's `get_delegation_status` checks are
- * rows of their own (`DelegationPollsRow`); the newest says how it ended.
+ * A delegation of a conversation from before `start_agent`: `Codex  #14be49e7
+ * Update the stale snapshot…  done · 1m 34s` — the task it was handed on the
+ * title line — and the first line of its result beside "Open conversation ↗".
+ * The panel holds the whole task, when the title line cuts it short. The
+ * agent's `get_delegation_status` checks are rows of their own
+ * (`DelegationPollsRow`); the newest says how it ended.
  */
 export const DelegationRow = memo(function DelegationRow({
   step,
 }: {
   step: ToolStep
 }) {
-  const { pinnedOnly } = useActivityRender()
   const { part } = step
-  // The newest report on its task: what its step bar and result read once it
-  // is no longer working — and, with nothing live or stored to go by, how it
-  // ended. The polls were handed over by this call's own task id.
+  // The newest report on its task: what its step bar and result read, and,
+  // with nothing stored to go by, how it ended. The polls were handed over by
+  // this call's own task id.
   const latest = useLatestTaskRow(step.laterPolls, delegateCallTaskId(part))
   const source = useMemo(
     () => ({
@@ -97,7 +90,7 @@ export const DelegationRow = memo(function DelegationRow({
     [part, latest]
   )
   const model = useDelegationCardModel(source)
-  if (!model.hasModel) return pinnedOnly ? null : <GenericRow step={step} />
+  if (!model.hasModel) return <GenericRow step={step} />
   return (
     <DelegationStepRow
       step={step}
@@ -111,9 +104,7 @@ export const DelegationRow = memo(function DelegationRow({
 /**
  * `resume_delegation`: the interrupted sub-agent running again, drawn as the
  * delegation row itself — a ⟳ on its ring says it came back, and the panel
- * adds why it was resumed. Its own call id is never a binding key (the broker
- * re-binds the child to the original `delegate_to_agent` call), so the
- * sub-agent is found by the task id in its arguments.
+ * adds why it was resumed.
  *
  * A refused resume (`not_resumable`, an unknown task) revived nothing: it
  * draws `fallback`, the workbench row that states the reason.
@@ -125,7 +116,6 @@ export const DelegationResumeRow = memo(function DelegationResumeRow({
   step: ToolStep
   fallback: ReactNode
 }) {
-  const { pinnedOnly } = useActivityRender()
   const { part } = step
   const call = useMemo(
     () =>
@@ -157,7 +147,7 @@ export const DelegationResumeRow = memo(function DelegationResumeRow({
   // A refusal still names the task's agent and child (with its real status),
   // which would pass for a sub-agent that came back — and bury the reason.
   if (!model.hasModel || isRefusedResume(part.output, part.errorText)) {
-    return pinnedOnly ? null : <>{fallback}</>
+    return <>{fallback}</>
   }
   return (
     <DelegationStepRow
@@ -191,35 +181,21 @@ function DelegationStepRow({
   const t = useTranslations("Folder.chat.activity")
   const tDelegation = useTranslations("Folder.chat.delegation")
   const statusText = useStatusText()
-  const { pinnedOnly } = useActivityRender()
   const viewerHost = useSessionViewerHost()
   const [dialogOpen, setDialogOpen] = useState(false)
   const status = delegationStepStatus(model.status)
-  const working = status === "running" || status === "awaiting"
-  // While it works, its own connection is the freshest source; the reports
-  // its checks returned cover the rest (and, once it is done, say how it
-  // ended).
-  const liveProgress = useChildProgress(
-    working ? model.childConnectionId : null
-  )
-  const progress = liveProgress ?? latest?.report.progress ?? null
+  const progress = latest?.report.progress ?? null
   const [open, setOpen] = useDisclosure(step.key, { defaultOpen: false })
   // The task on the title line, as one line; the panel repeats it only when
   // that line cuts it short (and holds it while open, whatever the width).
   const taskLine = model.task?.replace(/\s+/g, " ").trim() || null
   const { ref: taskRef, truncated: taskCut } =
     useTruncation<HTMLSpanElement>(taskLine)
-  const elapsed = useLiveElapsed(step.key, status === "running")
-
-  if (pinnedOnly && status !== "running" && status !== "awaiting") return null
 
   const result =
     model.status === "ok" || model.status === "err"
       ? previewLine(latest?.report.text, RESULT_PREVIEW_CHARS)
       : null
-  // While it works, what it is doing now stands where the result will be.
-  const current = working && status !== "awaiting" ? progress?.lastStep : null
-  const summary = result ?? current ?? null
   const openSession =
     model.childConversationId != null
       ? () =>
@@ -266,19 +242,14 @@ function DelegationStepRow({
             status={model.status}
             errorCode={model.errorCode}
             durationMs={latest?.report.durationMs ?? null}
-            clock={
-              elapsed !== null && elapsed >= LIVE_CLOCK_AFTER_MS
-                ? formatClock(elapsed)
-                : null
-            }
           />
         }
         addon={
           <ProgressLine
             progress={progress}
             working={status === "running"}
-            summary={summary}
-            summaryLive={!result}
+            summary={result}
+            summaryLive={false}
             onOpenSession={openSession}
           />
         }
@@ -354,9 +325,8 @@ function DelegationStepRow({
           open={dialogOpen}
           onOpenChange={setDialogOpen}
           childConversationId={model.childConversationId}
-          childConnectionId={model.childConnectionId}
+          childConnectionId={null}
           identity={model.identity}
-          kickoffTask={model.task}
         />
       ) : null}
     </>
@@ -365,66 +335,7 @@ function DelegationStepRow({
 
 type BadgeStatus = DelegationTaskRow["badge"]["status"]
 
-/** A delegation's checks, as the status rows that carry their results and any
- *  pending decision. `onStatusChange` hears what each row shows and
- *  `onOpenChange` whether its panel is open, keyed by row. */
-function PollRows({
-  rows,
-  onStatusChange,
-  onOpenChange,
-}: {
-  rows: DelegationTaskRow[]
-  onStatusChange: (key: string, status: BadgeStatus) => void
-  onOpenChange: (key: string, open: boolean) => void
-}) {
-  return (
-    <div className="space-y-0.5">
-      {rows.map((row) => (
-        <PollRow
-          key={row.key}
-          row={row}
-          onStatusChange={onStatusChange}
-          onOpenChange={onOpenChange}
-        />
-      ))}
-    </div>
-  )
-}
-
-function PollRow({
-  row,
-  onStatusChange,
-  onOpenChange,
-}: {
-  row: DelegationTaskRow
-  onStatusChange: (key: string, status: BadgeStatus) => void
-  onOpenChange: (key: string, open: boolean) => void
-}) {
-  const report = useCallback(
-    (status: BadgeStatus) => onStatusChange(row.key, status),
-    [onStatusChange, row.key]
-  )
-  const reportOpen = useCallback(
-    (open: boolean) => onOpenChange(row.key, open),
-    [onOpenChange, row.key]
-  )
-  return (
-    <DelegationStatusRow
-      kind="status"
-      taskId={row.taskId}
-      report={row.report}
-      badge={row.badge}
-      results={row.results}
-      runningConfirmed={row.runningConfirmed}
-      latestPollId={row.latestPollId}
-      onStatusChange={report}
-      onOpenChange={reportOpen}
-    />
-  )
-}
-
 function pollsStatus(statuses: BadgeStatus[]): StepStatus {
-  if (statuses.includes("waiting")) return "awaiting"
   if (statuses.includes("running")) return "running"
   if (statuses.includes("err")) return "failed"
   return "succeeded"
@@ -434,67 +345,195 @@ type PollsStep = Extract<ActivityStep, { type: "delegation-polls" }>
 
 /**
  * The agent's checks on its delegations: a thin `Waiting for task #… result
- * done · 1m 34s` row per task, which keeps the decision a waiting sub-agent
- * needs answered — and stays under a folded turn while it does.
+ * done · 1m 34s` row per task. Checks on more than one task fold into a group
+ * (`DelegationPollsGroup`), as a run of commands does.
  */
 export const DelegationPollsRow = memo(function DelegationPollsRow({
   step,
+  followed = false,
 }: {
   step: PollsStep
+  /** Something follows the checks in the reply: a row, or the answer. */
+  followed?: boolean
 }) {
   const t = useTranslations("Folder.chat.activity")
   const statusText = useStatusText()
-  const { pinnedOnly } = useActivityRender()
   const rows = useMemo(() => buildDelegationTaskRows(step.polls), [step.polls])
-  // What each row shows, which the live sub-agent can override (parked on
-  // the user under a still-spinning re-poll, or answered since): the rail
-  // follows the rows, not the polls alone.
-  const [shown, setShown] = useState<ReadonlyMap<string, BadgeStatus>>(
-    () => new Map()
-  )
-  const onStatusChange = useCallback((key: string, status: BadgeStatus) => {
-    setShown((prev) =>
-      prev.get(key) === status ? prev : new Map(prev).set(key, status)
-    )
-  }, [])
-  // Which rows have their panel open: as the last row, the rail runs beside an
-  // open one.
-  const [openKeys, setOpenKeys] = useState<ReadonlySet<string>>(() => new Set())
-  const onOpenChange = useCallback((key: string, open: boolean) => {
-    setOpenKeys((prev) => {
-      if (prev.has(key) === open) return prev
-      const next = new Set(prev)
-      if (open) next.add(key)
-      else next.delete(key)
-      return next
-    })
-  }, [])
+  const [open, setOpen] = useState(false)
   if (rows.length === 0) return null
-  const status = pollsStatus(
-    rows.map((row) => shown.get(row.key) ?? row.badge.status)
-  )
-  if (pinnedOnly && status !== "awaiting" && status !== "running") return null
+  const status = pollsStatus(rows.map((row) => row.badge.status))
+  if (rows.length > 1) {
+    return (
+      <DelegationPollsGroup
+        stepKey={step.key}
+        rows={rows}
+        status={status}
+        followed={followed}
+      />
+    )
+  }
   return (
-    <PollsLi
-      stepKey={step.key}
-      status={status}
-      // Only rows still drawn count: one that went away open never said it
-      // closed.
-      open={rows.some((row) => openKeys.has(row.key))}
-    >
+    <PollsLi stepKey={step.key} status={status} open={open}>
       <RailIcon
         icon={ActivityIcon}
         status={status}
         label={`${t("kind.delegation")}, ${statusText(status)}`}
       />
-      <PollRows
-        rows={rows}
-        onStatusChange={onStatusChange}
-        onOpenChange={onOpenChange}
-      />
+      <PollRow row={rows[0]!} onOpenChange={setOpen} />
     </PollsLi>
   )
 })
+
+function PollRow({
+  row,
+  onOpenChange,
+  variant,
+}: {
+  row: DelegationTaskRow
+  onOpenChange: (open: boolean) => void
+  variant?: "main" | "child"
+}) {
+  return (
+    <DelegationStatusRow
+      kind="status"
+      taskId={row.taskId}
+      report={row.report}
+      badge={row.badge}
+      results={row.results}
+      onOpenChange={onOpenChange}
+      variant={variant}
+    />
+  )
+}
+
+/**
+ * "Waited for results of 5 tasks · done": the checks on several delegations,
+ * one member row per task. Like a group of commands, it lists them as they
+ * run while the reply is written and slides shut once the reply has moved
+ * past it; reopened later it starts folded.
+ */
+function DelegationPollsGroup({
+  stepKey,
+  rows,
+  status,
+  followed,
+}: {
+  stepKey: string
+  rows: DelegationTaskRow[]
+  status: StepStatus
+  followed: boolean
+}) {
+  const t = useTranslations("Folder.chat.activity")
+  const statusText = useStatusText()
+  const { isStreaming } = useActivityRender()
+  const live = status === "running"
+  const ended = followed && !live
+  const { going } = useGroupPlace(followed)
+  const [open, setOpen] = useDisclosure(`group:${stepKey}`, {
+    defaultOpen: isStreaming && !ended,
+  })
+  const failures = rows.filter((row) => row.badge.status === "err").length
+  const allDone = rows.every((row) => row.badge.status === "ok")
+  const renderMember = (row: DelegationTaskRow) => (
+    <PollMember stepKey={stepKey} row={row} />
+  )
+
+  return (
+    <ActivityRow
+      stepKey={stepKey}
+      status={status}
+      marker={
+        <RailIcon
+          icon={ActivityIcon}
+          status={status}
+          label={`${t("kind.delegation")}, ${statusText(status)}`}
+        />
+      }
+      expandable
+      expanded={open}
+      onExpandedChange={setOpen}
+      slideShut={isStreaming && ended}
+      trailing={
+        failures > 0 ? (
+          <span className="text-tone-danger">
+            {t("metric.someFailed", { count: failures })}
+          </span>
+        ) : allDone ? (
+          t("metric.done")
+        ) : null
+      }
+      detail={() => (
+        <ActivityMembers
+          foot={{
+            working: going,
+            after: "dot",
+            motionScope: stepKey,
+            what: t("header.tasks", { count: rows.length }),
+            onFold: () => setOpen(false),
+          }}
+          members={rows}
+          renderMember={renderMember}
+        />
+      )}
+    >
+      <ShimmerText
+        active={live}
+        className={cn("font-medium", !live && "text-activity-secondary")}
+      >
+        {live
+          ? t("row.waitingTasks", { count: rows.length })
+          : t("row.waitedTasks", { count: rows.length })}
+      </ShimmerText>
+    </ActivityRow>
+  )
+}
+
+/** One task's checks inside a group: its status row on a dot of the group's
+ *  dashed rail. */
+function PollMember({
+  stepKey,
+  row,
+}: {
+  stepKey: string
+  row: DelegationTaskRow
+}) {
+  const [open, setOpen] = useState(false)
+  const stepStatus = badgeStepStatus(row.badge.status)
+  return (
+    <li
+      className="activity-child"
+      data-marker="dot"
+      data-status={stepStatus}
+      data-step-key={`${stepKey}:${row.key}`}
+      // As the last row it runs the dashed rail beside its open panel.
+      data-body={open ? "" : undefined}
+    >
+      <span className="activity-marker absolute start-[0.3125rem] top-[0.6875rem] flex size-1.5 items-center justify-center">
+        <RailDot
+          className={cn(
+            stepStatus === "failed" && "bg-tone-danger",
+            stepStatus === "running" && "animate-pulse bg-foreground/60"
+          )}
+        />
+      </span>
+      <div className="min-w-0">
+        <PollRow row={row} onOpenChange={setOpen} variant="child" />
+      </div>
+    </li>
+  )
+}
+
+function badgeStepStatus(status: BadgeStatus): StepStatus {
+  switch (status) {
+    case "running":
+    case "starting":
+      return "running"
+    case "err":
+      return "failed"
+    default:
+      return "succeeded"
+  }
+}
 
 /** `cancel_delegation`: one thin status row, like a check. */
 export const DelegationCancelRow = memo(function DelegationCancelRow({

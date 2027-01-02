@@ -43,13 +43,11 @@ const messageListViewSource = readFileSync(
 
 describe("ConversationDetailPanel new conversation layout", () => {
   it("keeps the new-conversation input in the welcome panel with the original scroll layout", () => {
-    expect(source).toContain(
-      "hideInput={isWelcomeMode || Boolean(acpLoadError)}"
-    )
+    expect(source).toContain("hideInput={!composerAvailable}")
 
     const welcomeBranchStart = source.indexOf("{isWelcomeMode ? (")
     const nextBranchStart = source.indexOf(
-      ") : showDraftHeader ?",
+      ") : (\n        messageListNode",
       welcomeBranchStart
     )
 
@@ -66,18 +64,22 @@ describe("ConversationDetailPanel new conversation layout", () => {
     expect(welcomeBranch).toContain('className="flex min-h-full flex-col"')
     expect(welcomeBranch).not.toContain("overflow-y-auto")
     expect(welcomeBranch).not.toContain("WelcomeBackdrop")
-    // The welcome input is flushed: the welcome column already supplies px-4, so
-    // the input must not double-pad (would make it narrower than the cards).
+    // The welcome input is flushed: the welcome column already supplies the
+    // docked composer's padding (`CHAT_DOCK_PX`, on the input's column and the
+    // tip's), so the input must not double-pad — it is as wide here as in a
+    // conversation with history, at every width.
+    expect(welcomeBranch.match(/^\s*CHAT_DOCK_PX$/gm)).toHaveLength(2)
+    expect(welcomeBranch).not.toContain("px-4")
     expect(welcomeBranch).toContain("flush")
-    // The welcome composer is taller (min-h-30) than the compact default kept by
-    // active/historical conversations.
-    expect(welcomeBranch).toContain("tall")
+    // The welcome composer has no floor of its own any more: one line, as
+    // every composer, until its text needs a second.
+    expect(welcomeBranch).not.toMatch(/^\s*tall$/m)
   })
 
   it("snaps the hidden keep-alive tab so `transition-all` descendants don't ghost", () => {
     // Inactive tabs stay mounted and hide with `visibility: hidden` (`invisible`).
     // In Tailwind v4 `transition-all` transitions `visibility` too, so welcome
-    // controls (agent pills, quick-action tabs, composer buttons) would linger
+    // controls (agent pills, composer buttons) would linger
     // 150–300ms as ghosts over the newly-active conversation. The wrapper must
     // carry `conversation-tab-hidden` next to `invisible`, and globals.css must
     // drop transitions for that subtree so visibility snaps. Both halves are
@@ -133,7 +135,7 @@ describe("ConversationDetailPanel new conversation layout", () => {
       'conversationFillsArea && "conversation-tab-hidden invisible"'
     )
     expect(workspaceLayoutSource).toMatch(
-      /conversationFillsArea &&\s*"absolute inset-0 z-30 bg-background ws-transparent-bg"/
+      /conversationFillsArea &&\s*"absolute inset-0 z-30 bg-canvas ws-transparent-bg"/
     )
     expect(workspaceLayoutSource).toContain(
       "inert={conversationFillsArea || undefined}"
@@ -162,7 +164,7 @@ describe("ConversationDetailPanel new conversation layout", () => {
     expect(conversationColumn).toContain('data-workspace-pane="conversation"')
     expect(conversationColumn).not.toContain('data-workspace-pane="files"')
     expect(conversationColumn).toMatch(
-      /conversationFillsArea &&\s*"absolute inset-0 z-30 bg-background ws-transparent-bg"/
+      /conversationFillsArea &&\s*"absolute inset-0 z-30 bg-canvas ws-transparent-bg"/
     )
     expect(conversationColumn).toContain("<TabBar maximizeControl />")
 
@@ -243,14 +245,16 @@ describe("ConversationDetailPanel new conversation layout", () => {
     // attached folder-branch-picker treatment still adds a solid surface
     // (`bg-background`, which goes transparent to reveal a workspace-bg image via
     // `ws-transparent-bg` instead of frosting) + the inset focus ring on top.
-    // The resting border is `border-foreground/20` (a touch darker than the
-    // near-invisible default `border-input`, and legible over a background image).
+    // The resting border is `border-foreground/15`, the assistant's box's:
+    // the two boxes share one measure (`ComposerFrame`), round-ended, the
+    // focus on the border alone.
     expect(messageInputSource).toContain(
-      "rounded-xl border border-foreground/20 bg-transparent transition-colors"
+      "codeg-composer-chrome codeg-composer-pill @container relative flex flex-col border border-foreground/15 bg-transparent transition-colors"
     )
-    expect(messageInputSource).toContain(
-      '"bg-background ws-transparent-bg focus-within:border-ring focus-within:ring-[3px] focus-within:ring-inset focus-within:ring-ring/50"'
-    )
+    expect(messageInputSource).toContain("COMPOSER_PILL_ROUND,")
+    expect(messageInputSource).toContain('"bg-background ws-transparent-bg"')
+    expect(messageInputSource).toContain('"focus-within:border-ring",')
+    expect(messageInputSource).not.toContain("focus-within:ring-[3px]")
     expect(pickerWrapper).not.toContain("border-t border-input")
     expect(pickerWrapper).not.toContain("bg-muted/30")
     expect(pickerWrapper).toContain("pt-1")
@@ -278,21 +282,26 @@ describe("ConversationDetailPanel new conversation layout", () => {
     expect(conversationShellSource).toContain(
       'className="mx-auto w-full chat-content-w"'
     )
-    // Ordinary (active/historical) chat input keeps its own px-4 gutter to align
-    // with the sibling cards in conversation-shell AND a tight bottom gap (pb-1)
-    // matching the attached folder/branch row's `pt-1` top gap; only the welcome
-    // input drops the gutter via `flush` (the welcome column already provides
-    // px-4) and uses the same pb-1.
-    expect(chatInputSource).toContain(
-      'cn("pt-0", flush ? "pb-1" : "px-4 pb-1")'
+    // Ordinary (active/historical) chat input keeps the dock's own padding
+    // (`CHAT_DOCK_PX`, shared with the sibling cards in conversation-shell, so
+    // they stay aligned) AND a tight bottom gap (pb-1) matching the attached
+    // folder/branch row's `pt-1` top gap; only the welcome input drops the
+    // padding via `flush` (the welcome column already provides it) and uses
+    // the same pb-1.
+    expect(chatInputSource).toMatch(
+      /flush \? "pb-1" : cn\("pb-1", CHAT_DOCK_PX\)/
     )
-    // The composer's ceiling is still the caller's, but its FLOOR travels
-    // through `tall` rather than a `min-h-*` smuggled in via `className`: the
-    // box's floor and the editable area's are two halves of one number, and
-    // only MessageInput knows the action row between them (composer-sizing.ts,
-    // #746). A `min-h-*` set from out here would re-open that split.
-    expect(chatInputSource).toContain("tall={tall}")
-    expect(chatInputSource).toContain('className="max-h-60"')
+    expect(conversationShellSource).toContain(
+      'cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)'
+    )
+    // No floor travels from out here: the box is as tall as its rows.
+    expect(chatInputSource).not.toContain("tall")
+    expect(chatInputSource).not.toMatch(/min-h-(?!0\b)/)
+    // The ceiling is on the editor now (`COMPOSER_EDITOR_MAX_HEIGHT`, the old
+    // box cap less the action row): the frame eases to its grid's height, so
+    // a cap on the box would clip the text instead of scrolling it.
+    expect(chatInputSource).not.toContain("max-h-60")
+    expect(messageInputSource).toContain("COMPOSER_EDITOR_MAX_HEIGHT")
     expect(chatInputSource).not.toMatch(/className=.*min-h-/)
     expect(chatInputSource).not.toContain("containerClassName")
     expect(source).not.toContain("containerClassName")
@@ -465,13 +474,22 @@ describe("ConversationDetailPanel chat-mode send path", () => {
   it("surfaces a non-silent error when the eager scratch-dir prepare fails", () => {
     // Without offline compose, a failed mkdir would silently disable the
     // composer forever; the eager effect must surface it instead.
-    expect(source).toContain(
-      'setAgentConnectError(tWelcome("prepareSessionFailed"))'
+    expect(source).toMatch(
+      /notify\(\{\s+level: "error",\s+key: [^\n]+\s+title: tWelcome\("prepareSessionFailed"\)/
     )
   })
 })
 
 describe("ConversationDetailPanel send-path hardening", () => {
+  /** `handleSend` up to where the message is put on the list. */
+  const sendHandler = () => {
+    const start = source.indexOf("const handleSend = useCallback(")
+    const end = source.indexOf("const builtTurn =", start)
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    return source.slice(start, end)
+  }
+
   // Guards for the production-readiness fixes from the Codex review of the
   // chat-mode work. The behavioral cores (readiness predicate, duplicate-create
   // rejection) are unit-tested in src/lib/queue-flush.test.ts; these assert they
@@ -481,7 +499,38 @@ describe("ConversationDetailPanel send-path hardening", () => {
     // cwd; sending then would hit the wrong workspace. handleSend must gate on
     // the readiness predicate (connected AND cwd matches), like the flush effect.
     expect(source).toContain("isConnectionReady(")
-    expect(source).toContain("if (!connectionReady) return")
+    expect(sendHandler()).toContain("if (!connectionReady) {")
+  })
+
+  it("lets a ready connection take the message, whatever the agent list says", () => {
+    // An agent can be reported missing after the draft connected to it. What
+    // the list says is only a reason to give where there is no connection.
+    const send = sendHandler()
+    const refusal = send.slice(
+      send.indexOf("if (!connectionReady) {"),
+      send.indexOf("return false")
+    )
+    expect(refusal).toContain(
+      "if (!hasPersistedConversation && !canAutoConnect)"
+    )
+    expect(refusal).toContain("enable-agent-first:")
+    expect(send.match(/canAutoConnect/g)).toHaveLength(1)
+  })
+
+  it("answers false for a message it does not take, so the box keeps it", () => {
+    // Nothing before the optimistic turn returns bare, save the two that put
+    // the message somewhere: back into the composer, or into the queue.
+    const send = sendHandler()
+    expect(send.match(/return false\n/g)).toHaveLength(2)
+    expect(send.match(/return\n/g)).toHaveLength(2)
+    expect(send).toMatch(/handBackToComposer\(draft\.blocks\)\s+return\n/)
+    expect(send).toMatch(/mqEnqueue\([^)]*\)\s+return\n/)
+  })
+
+  it("takes no second message while the first one's row is being created", () => {
+    expect(source).toMatch(
+      /const selectorsLoading =\s+\(sessionSettingUp && nextAgent === null\) \|\|\s+settingsHeld \|\|\s+\(hasSentMessage && !hasPersistedConversation\)/
+    )
   })
 
   it("gates the queue auto-flush on the SAME readiness predicate as the send", () => {
@@ -491,7 +540,8 @@ describe("ConversationDetailPanel send-path hardening", () => {
     // term was added to `connectionReady` while the flush kept its own inlined
     // connStatus+cwd pair, so a draft whose agent had just been switched — its
     // old connection still live at the same cwd — silently ate the message.
-    // Both must read the one variable.
+    // The flush reads that one variable, and on top of it the wait for the
+    // session's settings that the send button has.
     //
     // Scoped to the flush effect's own body: `connStatus` is a legitimate gate
     // elsewhere in the file (answering a question, forking), so banning it
@@ -502,8 +552,11 @@ describe("ConversationDetailPanel send-path hardening", () => {
     expect(end).toBeGreaterThan(start)
     const flushEffect = source.slice(start, end)
 
-    expect(flushEffect).toContain("if (!connectionReady) return")
-    expect(flushEffect).toContain("if (!connectionReadyRef.current) return")
+    expect(source).toContain(
+      "const readyToSend = connectionReady && !selectorsLoading"
+    )
+    expect(flushEffect).toContain("if (!readyToSend) return")
+    expect(flushEffect).toContain("if (!readyToSendRef.current) return")
     // No re-spelling of the predicate: the connection is judged ONLY through
     // the shared variable.
     expect(flushEffect).not.toContain("connStatus")
@@ -526,13 +579,16 @@ describe("ConversationDetailPanel send-path hardening", () => {
     expect(effectWithDeps).toContain("if (queueSteerInFlight) return")
     // …and as a dependency, so releasing the hold re-runs the flush.
     expect(effectWithDeps).toMatch(
-      /queueSteerInFlight,\s+editInFlight,\s+\]\)$/
+      /queueSteerInFlight,\s+editInFlight,\s+queueHeadInEdit,\s+stopped,\s+\]\)$/
     )
     // An edited message between its rewind and its send holds it the same
     // way (`handleEditUserTurn`): nothing else may take the cut session's
     // first turn, so the timer re-checks the ref too.
     expect(effectWithDeps).toContain("if (editInFlight) return")
     expect(effectWithDeps).toContain("if (editInFlightRef.current) return")
+    // So does the next message while it is open for editing: sent as it was, it
+    // would go out again with the correction.
+    expect(effectWithDeps).toContain("if (queueHeadInEdit) return")
 
     const steerStart = source.indexOf("const handleQueueSteer = useCallback")
     expect(steerStart).toBeGreaterThan(-1)
@@ -542,16 +598,16 @@ describe("ConversationDetailPanel send-path hardening", () => {
     )
     // Set BEFORE the first await, cleared in a finally. Both must be found: a
     // missing setter's -1 would otherwise pass the ordering check.
-    const holdAt = steerHandler.indexOf("setQueueSteerInFlight(true)")
+    const holdAt = steerHandler.indexOf("setInsertInFlight(true)")
     const awaitAt = steerHandler.indexOf("await deliverQueuedSteer(")
     expect(holdAt).toBeGreaterThan(-1)
     expect(holdAt).toBeLessThan(awaitAt)
     expect(steerHandler).toContain("finally {")
-    expect(steerHandler).toContain("setQueueSteerInFlight(false)")
+    expect(steerHandler).toContain("setInsertInFlight(false)")
     // A turn-end fallback must use the existing mode/readiness/busy handling,
     // without a second prompt or optimistic-message path in this callback.
     expect(steerHandler).toContain("() => mqMoveToFront(id)")
-    expect(steerHandler).toContain("if (delivered) mqRemove(id)")
+    expect(steerHandler).toContain("if (delivered) mqRemove(id, item.draft)")
     // …and still tells the user the row became the next turn, not an insert.
     expect(steerHandler).toContain(
       'else toast.info(tCmp("steerQueuedInstead"))'
@@ -560,11 +616,11 @@ describe("ConversationDetailPanel send-path hardening", () => {
     expect(steerHandler).not.toContain("appendOptimisticTurn(")
   })
 
-  it("disables the welcome composer while connected-but-not-ready", () => {
-    // The composer reads a downgraded status so its send affordance is disabled
+  it("disables both composers while connected-but-not-ready", () => {
+    // They read a downgraded status so their send affordance is disabled
     // during the transient mismatch window instead of inviting a rejected send.
     expect(source).toContain("composerConnStatus")
-    expect(source).toContain("status={composerConnStatus}")
+    expect(source.match(/status=\{composerConnStatus\}/g)).toHaveLength(2)
   })
 
   it("single-flights the unbound create before any optimistic mutation", () => {
@@ -580,9 +636,54 @@ describe("ConversationDetailPanel send-path hardening", () => {
     expect(optimisticIdx).toBeGreaterThan(guardIdx)
   })
 
+  it("keeps the first message of a tab closed while its row is created", () => {
+    // Both kinds of create (chat and folder) leave early then: the message is
+    // listed under the new conversation as "Not sent".
+    const exits = source.match(
+      /if \(!mountedRef\.current\) \{\s+keepAsNotSent\(newConversationId\)\s+return/g
+    )
+    expect(exits).toHaveLength(2)
+    const start = source.indexOf("const keepAsNotSent = (rowId: number) => {")
+    expect(start).toBeGreaterThan(-1)
+    const keep = source.slice(
+      start,
+      source.indexOf("refreshConversations()", start)
+    )
+    expect(keep).toContain("track(rowId).failed(null)")
+  })
+
+  // What `requeued` does: `unsent-prompts.test.tsx`.
+  it("queues a message again when its connection was gone", () => {
+    const start = source.indexOf("const onNotSent = () => {")
+    expect(start).toBeGreaterThan(-1)
+    const notSent = source.slice(start, source.indexOf("\n      }\n", start))
+    expect(notSent).toContain("removeOptimisticTurn(")
+    expect(notSent).toContain("requeue(draft, opts?.promptHandle)")
+    // But one that goes on with a cut-off turn, which is offered again.
+    expect(notSent).toMatch(
+      /if \(opts\?\.continuesCutOff\) \{[^}]*tracked\?\.settled\(\)\s+\}/
+    )
+    expect(source).toContain(
+      "tracked?.requeued(mqRequeueFront, queued, promptHandle)"
+    )
+    // Under the id it had: it goes out once at most.
+    const sendAgain = source.slice(
+      source.indexOf("autoSendQueueRef.current()"),
+      source.indexOf("}, wait)")
+    )
+    expect(sendAgain).toContain("sent: next.sent")
+  })
+
+  it("queues the next message while one is out without an answer", () => {
+    expect(sendHandler()).toContain(
+      "boundId !== null && hasUnansweredPrompt(boundId)"
+    )
+  })
+
   it("fully restores pre-send state when the create fails", () => {
     // A failed create must not strand the user behind a blank panel: drop the
-    // optimistic turn, return to welcome mode, re-seed the draft, surface error.
+    // optimistic turn, return to welcome mode, hand the message back, surface
+    // the error.
     const catchIdx = source.indexOf(
       '"[ConversationTabView] create conversation:"'
     )
@@ -590,10 +691,8 @@ describe("ConversationDetailPanel send-path hardening", () => {
     const catchBlock = source.slice(catchIdx, catchIdx + 1500)
     expect(catchBlock).toContain("removeOptimisticTurn(")
     expect(catchBlock).toContain("setHasSentMessage(false)")
-    expect(catchBlock).toContain("saveMessageInputDraft(")
-    expect(catchBlock).toContain(
-      'setAgentConnectError(tWelcome("createConversationFailed"))'
-    )
+    expect(catchBlock).toContain("handBackToComposer(draft.blocks)")
+    expect(catchBlock).toContain('title: tWelcome("createConversationFailed")')
   })
 })
 
@@ -608,12 +707,44 @@ describe("ConversationDetailPanel session-load failure surface", () => {
     )
   })
 
-  it("docks the load error at the composer with the recovery actions", () => {
-    // The composer input stays hidden (a send can't reach the dead session)…
-    expect(source).toContain(
-      "hideInput={isWelcomeMode || Boolean(acpLoadError)}"
+  it("reloads the runtime key for both the menu and the error banner", () => {
+    // A persisted draft tab can still subscribe under its virtual key.
+    const start = source.indexOf("const reloadRuntimeDetail = useCallback")
+    expect(start).toBeGreaterThan(-1)
+    const reload = source.slice(
+      start,
+      source.indexOf("// Cleanup runtime data on unmount", start)
     )
-    // …and the banner takes its place, explaining why and offering recovery.
+    expect(reload).toContain(
+      "setDbConversationId(effectiveConversationId, dbConversationId)"
+    )
+    expect(reload).toContain("refetchDetail(effectiveConversationId)")
+    expect(reload).not.toContain("refetchDetail(dbConversationId")
+    // The menu's says how the reload itself went, not how the row's did, and
+    // says nothing of one that was cut short.
+    expect(reload).toContain(
+      'if (outcome === null || outcome === "cancelled") return'
+    )
+    expect(reload).toContain('t("reloadFailed"')
+    expect(reload).toMatch(
+      /reloadRuntimeDetail\(\)\.then\([\s\S]*if \(outcome === null\) toast\.success\(t\("reloaded"\)\)\s+else reportReloadFailure\(outcome\)/
+    )
+    expect(reload.match(/toast\.success\(/g)).toHaveLength(1)
+    // The banner's fails the same way.
+    const retry = source.slice(source.indexOf("const handleReloadDetail ="))
+    expect(retry.slice(0, retry.indexOf("  }, ["))).toMatch(
+      /reloadRuntimeDetail\(\)\.then\([\s\S]*reportReloadFailure\(outcome\)/
+    )
+  })
+
+  it("docks the load error at the composer with the recovery actions", () => {
+    // The composer input stays hidden (a send can't reach the dead session),
+    // but for a message that goes to another agent…
+    expect(source).toMatch(
+      /const composerAvailable =\s+!isWelcomeMode && \(!acpLoadError \|\| nextAgent !== null\)\n/
+    )
+    expect(source).toContain("hideInput={!composerAvailable}")
+    // …and the banner is there, explaining why and offering recovery.
     expect(source).toContain("composerBanner={acpLoadErrorBanner}")
     const bannerStart = source.indexOf("const acpLoadErrorBanner")
     expect(bannerStart).toBeGreaterThan(-1)

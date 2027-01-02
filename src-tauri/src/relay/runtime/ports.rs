@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use codeg_relay_proto::{DeviceEntry, HostIdentity, RegionsConfig};
+use codeg_relay_proto::{DeviceEntry, HostIdentity, Jwks, RegionsConfig};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
@@ -18,6 +18,7 @@ use crate::relay::dto::{RelayLimits, RelaySrnAccount};
 use crate::relay::link::{
     DataSocket, LinkConfig, LinkCredential, LinkError, LinkEvent, OwnRelayProblem,
 };
+use crate::relay::srn::SelectedRegion;
 use crate::relay::srn_regions::{RefreshTrigger, RegionsSnapshot};
 use crate::web::shutdown::ShutdownSignal;
 
@@ -85,9 +86,13 @@ pub trait SrnPort: Send + Sync {
         name: &str,
         may_register: bool,
     ) -> Result<SrnConnection, LinkError>;
-    /// The selected region's `api` origin, tried first for SpaceRing's relay
-    /// requests; `None`: the main site only.
-    fn set_region_api(&self, api: Option<String>);
+    /// The selected region: its `api` origin is tried first for SpaceRing's
+    /// relay requests, and its id goes with token requests; `None`: the main
+    /// site only, and no region named.
+    fn set_region(&self, region: Option<SelectedRegion>);
+    /// SpaceRing's JWKS, fetched now: the keys its pairing tickets are
+    /// signed with (`relay::srn_tickets` caches it).
+    async fn relay_jwks(&self) -> Result<Jwks, String>;
 }
 
 /// SpaceRing's region config (`relay::srn_regions::SrnRegions` in the app).
@@ -101,16 +106,23 @@ pub trait RegionsPort: Send + Sync {
     fn subscribe(&self) -> watch::Receiver<Arc<RegionsConfig>>;
     /// Fetches the config again; `selected` orders the origins tried.
     async fn refresh(&self, trigger: RefreshTrigger, selected: Option<&str>);
-    /// Measures this computer's latency to every region, unless the last
-    /// measurement started less than `reuse_within` ago and covers every
-    /// region; `on_each` runs after each region's result is in.
-    async fn measure_latency(&self, reuse_within: Duration, on_each: &(dyn Fn() + Send + Sync));
+    /// Measures this computer's latency to every region, through the
+    /// person's proxy only when `use_proxy`, unless the last measurement
+    /// went the same way, started less than `reuse_within` ago and covers
+    /// every region; `on_each` runs after each region's result is in.
+    async fn measure_latency(
+        &self,
+        reuse_within: Duration,
+        use_proxy: bool,
+        on_each: &(dyn Fn() + Send + Sync),
+    );
 }
 
 /// Checks a self-hosted relay before it is saved.
 #[async_trait]
 pub trait OwnRelayProbe: Send + Sync {
-    async fn probe(&self, origin: &str, key: &str) -> Result<(), OwnRelayProblem>;
+    /// `use_proxy`: reach it through the person's proxy, as its link will.
+    async fn probe(&self, origin: &str, key: &str, use_proxy: bool) -> Result<(), OwnRelayProblem>;
 }
 
 /// A live tunnel, as the runtime steers it (`relay::tunnel::Tunnel` in the
@@ -171,6 +183,8 @@ pub struct FixedRegions {
     pub measured: AtomicUsize,
     /// The `reuse_within` of each measurement asked for.
     pub measured_reuse: std::sync::Mutex<Vec<Duration>>,
+    /// Whether each went through the proxy.
+    pub measured_proxy: std::sync::Mutex<Vec<bool>>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -182,6 +196,7 @@ impl FixedRegions {
             refreshes: std::sync::Mutex::new(Vec::new()),
             measured: AtomicUsize::new(0),
             measured_reuse: std::sync::Mutex::new(Vec::new()),
+            measured_proxy: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -242,7 +257,16 @@ impl RegionsPort for FixedRegions {
             .push(name);
     }
 
-    async fn measure_latency(&self, reuse_within: Duration, on_each: &(dyn Fn() + Send + Sync)) {
+    async fn measure_latency(
+        &self,
+        reuse_within: Duration,
+        use_proxy: bool,
+        on_each: &(dyn Fn() + Send + Sync),
+    ) {
+        self.measured_proxy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(use_proxy);
         self.measured.fetch_add(1, Ordering::SeqCst);
         self.measured_reuse
             .lock()

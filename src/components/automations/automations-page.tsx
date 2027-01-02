@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from "react"
-import { useTranslations } from "next-intl"
+import { useLocale, useTranslations } from "next-intl"
 import { toast } from "sonner"
 import {
   CalendarClock,
@@ -100,7 +100,11 @@ import {
   automationSetEnabled,
   automationUpdate,
 } from "@/lib/api"
+import { CONVERSATION_STOP_CHANGED_EVENT } from "@/lib/api/sources"
+import { toErrorMessage } from "@/lib/app-error"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
+import { resetClock } from "@/lib/usage-limits/format"
+import { useNow } from "@/lib/usage-limits/use-now"
 import { cn } from "@/lib/utils"
 import {
   clearAutomationsFocus,
@@ -133,7 +137,7 @@ function StatusChip({ status }: { status: string | null }) {
   return (
     <span
       className={cn(
-        "inline-flex h-5 shrink-0 items-center rounded-full px-2 text-[0.6875rem] font-medium",
+        "inline-flex h-5 shrink-0 items-center rounded-4xl px-2 text-[0.6875rem] font-medium",
         STATUS_STYLES[status] ?? "bg-muted text-muted-foreground"
       )}
     >
@@ -396,7 +400,7 @@ export function AutomationsPage() {
         await fn()
         await refetch()
       } catch (e) {
-        toast.error(e instanceof Error ? e.message : String(e))
+        toast.error(toErrorMessage(e))
       }
     },
     [refetch]
@@ -654,7 +658,7 @@ const DETAIL_SURFACE_CLASS = "h-full bg-card/50"
  *  borderless muted pill, `ws-msg-chip` keeping it legible over a workspace
  *  background image (inert without one). */
 const FILTER_PILL_CLASS =
-  "h-8 w-auto min-w-0 gap-1.5 rounded-full border-transparent bg-muted/70 px-3 text-[0.8125rem] font-medium shadow-none ws-msg-chip hover:bg-muted"
+  "h-8 w-auto min-w-0 gap-1.5 rounded-4xl border-transparent bg-muted/70 px-3 text-[0.8125rem] font-medium shadow-none ws-msg-chip hover:bg-muted"
 
 /**
  * The page toolbar: filter pills left, the New primary right — the title itself
@@ -732,7 +736,7 @@ function PageToolbar({
         <Button
           type="button"
           size="sm"
-          className="h-8 gap-1 rounded-full px-3.5 text-[0.8125rem]"
+          className="h-8 gap-1 rounded-4xl px-3.5 text-[0.8125rem]"
           onClick={onNew}
         >
           <Plus className="size-4" aria-hidden="true" />
@@ -893,7 +897,7 @@ export function AutomationListItem({
             className={cn(
               // The border is always in the box (transparent when unselected)
               // so selecting a row never shifts its height by 2px.
-              "group flex h-8 w-full items-center rounded-full border pr-1 transition-colors",
+              "group flex h-8 w-full items-center rounded-4xl border pr-1 transition-colors",
               // Selection can't lean on fill alone: in the light theme
               // `--accent` and `--muted` are the SAME token value
               // (oklch(0.97)), so `bg-accent` on the muted list panel is a
@@ -911,7 +915,7 @@ export function AutomationListItem({
             <button
               type="button"
               onClick={onSelect}
-              className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-full pl-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+              className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-4xl pl-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
             >
               <span className="relative flex size-5 shrink-0 items-center justify-center">
                 <AgentIcon
@@ -1100,7 +1104,7 @@ export function AutomationDetail({
       await fn()
       await refetch()
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e))
+      toast.error(toErrorMessage(e))
     } finally {
       setBusy(false)
     }
@@ -1162,7 +1166,7 @@ export function AutomationDetail({
           <div className="flex gap-2">
             <Button
               size="sm"
-              className="h-8 gap-1.5 rounded-full px-3.5 text-[0.8125rem]"
+              className="h-8 gap-1.5 rounded-4xl px-3.5 text-[0.8125rem]"
               onClick={() => run(() => automationRunNow(automation.id))}
               disabled={busy}
             >
@@ -1172,7 +1176,7 @@ export function AutomationDetail({
             <Button
               size="sm"
               variant="outline"
-              className="h-8 gap-1.5 rounded-full px-3.5 text-[0.8125rem]"
+              className="h-8 gap-1.5 rounded-4xl px-3.5 text-[0.8125rem]"
               onClick={onEdit}
             >
               <Pencil className="size-3.5" aria-hidden="true" />
@@ -1301,6 +1305,9 @@ function RunHistory({
   onConversationOpened?: () => void
 }) {
   const t = useTranslations("Automations")
+  const tTasks = useTranslations("Tasks")
+  const locale = useLocale()
+  const now = useNow(60_000)
   const { openTab } = useTabActions()
   const { openConversations } = useWorkbenchRoute()
   const [runs, setRuns] = useState<AutomationRun[]>([])
@@ -1325,14 +1332,20 @@ function RunHistory({
     // eslint-disable-next-line react-hooks/set-state-in-effect -- loading flag for the fetch + subscription below
     setLoading(true)
     void load()
-    let unsub: (() => void) | undefined
+    const unsubs: (() => void)[] = []
     let cancelled = false
-    void subscribe(AUTOMATION_CHANGED_EVENT, () => {
-      void load()
-    }).then((u: () => void) => {
-      if (cancelled) u()
-      else unsub = u
-    })
+    // The second: a run's conversation begins to wait, or goes on.
+    for (const event of [
+      AUTOMATION_CHANGED_EVENT,
+      CONVERSATION_STOP_CHANGED_EVENT,
+    ]) {
+      void subscribe(event, () => {
+        void load()
+      }).then((u: () => void) => {
+        if (cancelled) u()
+        else unsubs.push(u)
+      })
+    }
     // A run that settled while the WS was disconnected drops its event (the
     // broadcaster skips when receiver_count == 0), so re-load on reconnect to
     // clear a stale "running" row. No-op on desktop IPC.
@@ -1341,7 +1354,7 @@ function RunHistory({
     })
     return () => {
       cancelled = true
-      unsub?.()
+      for (const unsub of unsubs) unsub()
       offReconnect?.()
     }
   }, [load])
@@ -1364,7 +1377,7 @@ function RunHistory({
       await load()
       await onChanged()
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e))
+      toast.error(toErrorMessage(e))
     }
   }
 
@@ -1471,7 +1484,13 @@ function RunHistory({
                     ) : null}
                   </span>
                 </div>
-                {r.error ? (
+                {r.waits_until ? (
+                  <span className="truncate text-[0.6875rem] text-muted-foreground">
+                    {tTasks("limitWaitNote", {
+                      time: resetClock(Date.parse(r.waits_until), now, locale),
+                    })}
+                  </span>
+                ) : r.error ? (
                   <span className="truncate text-[0.6875rem] text-destructive">
                     {r.error}
                   </span>

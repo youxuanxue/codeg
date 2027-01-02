@@ -48,9 +48,8 @@ pub struct TemplateFile {
 }
 
 /// The `@spacering-net/codeg-extension` version range a new extension
-/// depends on: the SDK of host API 1.4 (the authoring skill's), whose mount
-/// calls are typed.
-const SDK_SPEC: &str = "^1.4.2";
+/// depends on: the templates need nothing newer than the SDK of host API 1.6.
+const SDK_SPEC: &str = "^1.7.0";
 
 /// Overrides [`SDK_SPEC`], e.g. with a `file:` path to a local SDK tarball
 /// (plan §11.9).

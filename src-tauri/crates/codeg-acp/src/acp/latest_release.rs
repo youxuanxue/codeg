@@ -25,6 +25,9 @@
 //!   archives, which share no version slot with the CLI codeg installs, so the
 //!   registry could never offer it anything.
 //! - uvx: nothing, since Custom install does not support it.
+//! - native (Claude Code, Codex, Pi): the vendor's own release feed, read by
+//!   the runtime store ([`crate::runtime_store`]). It leaves out a release its
+//!   install would refuse, and a prerelease.
 //! - system (the user's own install, e.g. Kiro CLI): nothing, since its own
 //!   updater keeps it current.
 //!
@@ -42,6 +45,7 @@ use crate::commands::acp::{
     NPM_OFFICIAL_REGISTRY,
 };
 use crate::models::agent::AgentType;
+use crate::runtime_store::Cli;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentLatestRelease {
@@ -87,6 +91,9 @@ fn publisher_github_repo(agent_type: AgentType) -> Option<&'static str> {
 /// `None`.
 pub async fn resolve(agent_type: AgentType) -> Result<Option<AgentLatestRelease>, AppCommandError> {
     let meta = registry::get_agent_meta(agent_type);
+    if matches!(meta.distribution, AgentDistribution::Native { .. }) {
+        return native_latest(agent_type).await;
+    }
     let custom_source = agent_type.custom_id().and_then(custom_registry::source_of);
     let Some(lookup) = lookup_for(&meta, custom_source) else {
         return Ok(None);
@@ -94,7 +101,7 @@ pub async fn resolve(agent_type: AgentType) -> Result<Option<AgentLatestRelease>
     match lookup {
         Lookup::Npm { package_name, pin } => Ok(fetch_npm_latest(&package_name)
             .await?
-            .and_then(|latest| npx_offer(pin, &latest))),
+            .and_then(|latest| newer_offer(pin, &latest))),
         Lookup::AcpRegistry { pin, pinned_url } => Ok(remote_registry::fetch_binary_release(
             agent_type,
             registry::current_platform(),
@@ -109,6 +116,27 @@ pub async fn resolve(agent_type: AgentType) -> Result<Option<AgentLatestRelease>
             .await?
             .and_then(|release| github_offer(pin, pinned_url, &release))),
     }
+}
+
+/// The vendor's newest release of a native CLI, when it is newer than the
+/// version Codeg recommends. `None` before readiness runs.
+async fn native_latest(
+    agent_type: AgentType,
+) -> Result<Option<AgentLatestRelease>, AppCommandError> {
+    let (Some(service), Some(cli)) = (
+        crate::readiness::running(),
+        Cli::from_agent_type(agent_type),
+    ) else {
+        return Ok(None);
+    };
+    let Some(tested) = service.tested_version(agent_type) else {
+        return Ok(None);
+    };
+    let latest = service
+        .latest_version(cli)
+        .await
+        .map_err(|e| AppCommandError::network(e.to_string()))?;
+    Ok(latest.and_then(|latest| newer_offer(&tested, &latest)))
 }
 
 /// `custom_source` is the definition's origin for a registered custom agent,
@@ -157,6 +185,8 @@ fn lookup_for(meta: &AcpAgentMeta, custom_source: Option<CustomAgentSource>) -> 
         // Upgrade action); codeg pins no version of it. Already ruled out by
         // `supports_custom_version` above.
         AgentDistribution::System { .. } => None,
+        // Looked up by the runtime store ([`native_latest`]).
+        AgentDistribution::Native { .. } => None,
     }
 }
 
@@ -286,8 +316,8 @@ fn github_offer(
     })
 }
 
-/// The `latest` dist-tag's version, when it is newer than the pin.
-fn npx_offer(pin: &str, latest: &str) -> Option<AgentLatestRelease> {
+/// A published version, when it is newer than the pin.
+fn newer_offer(pin: &str, latest: &str) -> Option<AgentLatestRelease> {
     let version = sanitize_custom_version(latest)?;
     is_strictly_newer(&version, pin).then_some(AgentLatestRelease { version })
 }
@@ -531,13 +561,13 @@ mod tests {
 
     #[test]
     fn npm_latest_is_offered_only_when_newer_than_the_pin() {
-        assert_eq!(npx_offer("1.0.41", "1.0.44"), offer("1.0.44"));
-        assert_eq!(npx_offer("1.0.41", "v1.0.44"), offer("1.0.44"));
-        assert_eq!(npx_offer("1.0.41", "1.0.41"), None);
-        assert_eq!(npx_offer("1.0.41", "1.0.40"), None);
+        assert_eq!(newer_offer("1.0.41", "1.0.44"), offer("1.0.44"));
+        assert_eq!(newer_offer("1.0.41", "v1.0.44"), offer("1.0.44"));
+        assert_eq!(newer_offer("1.0.41", "1.0.41"), None);
+        assert_eq!(newer_offer("1.0.41", "1.0.40"), None);
         // Nothing Custom install would refuse.
         for latest in ["latest", "1", "", " ", "1.0.44 || 2", "../1.0.44"] {
-            assert_eq!(npx_offer("1.0.41", latest), None, "{latest:?}");
+            assert_eq!(newer_offer("1.0.41", latest), None, "{latest:?}");
         }
     }
 
@@ -736,27 +766,11 @@ mod tests {
         // A system-installed agent updates itself; codeg has no pin for it.
         let kiro = registry::get_agent_meta(AgentType::Kiro);
         assert_eq!(lookup_for(&kiro, None), None);
-        assert_eq!(
-            lookup_for(&registry::get_agent_meta(AgentType::Antigravity), None),
-            None
-        );
-    }
-
-    // Exercise the upstream managed-distribution path with a fixture. The
-    // built-in Antigravity uses the host CLI and must never receive an offer.
-    fn managed_antigravity_fixture() -> AcpAgentMeta {
-        meta(
-            AgentType::Antigravity,
-            binary(
-                "1.5.32",
-                "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_mac_arm64.tar.gz",
-            ),
-        )
     }
 
     #[test]
     fn managed_antigravity_is_looked_up_in_its_own_github_releases() {
-        let antigravity = managed_antigravity_fixture();
+        let antigravity = registry::get_agent_meta(AgentType::Antigravity);
         let Some(Lookup::GithubRelease {
             repo,
             pin,
@@ -766,9 +780,9 @@ mod tests {
             panic!("Antigravity's pinned release is looked up on GitHub");
         };
         assert_eq!(repo, "google-antigravity/antigravity-cli");
-        assert_eq!(pin, "1.5.32");
+        assert_eq!(pin, "1.6.7");
         assert!(pinned_url.starts_with(
-            "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/"
+            "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.7/"
         ));
         assert_eq!(
             github_latest_url(repo),
@@ -821,7 +835,7 @@ mod tests {
 
     #[test]
     fn a_github_release_is_offered_only_with_this_platforms_archive() {
-        let antigravity = managed_antigravity_fixture();
+        let antigravity = registry::get_agent_meta(AgentType::Antigravity);
         let Some(Lookup::GithubRelease {
             pin, pinned_url, ..
         }) = lookup_for(&antigravity, None)
@@ -829,16 +843,16 @@ mod tests {
             panic!("Antigravity's pinned release is looked up on GitHub");
         };
         // Built from THIS platform's pinned URL, so the test holds on every
-        // target.
-        let next = apply_custom_version_to_url(pinned_url, pin, "1.5.33");
-        let other = "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.33/agy_cli_other_platform.zip";
+        // target; the version is one no pin reaches.
+        let next = apply_custom_version_to_url(pinned_url, pin, "99.0.0");
+        let other = "https://github.com/google-antigravity/antigravity-cli/releases/download/99.0.0/agy_cli_other_platform.zip";
         assert_eq!(
-            github_offer(pin, pinned_url, &github_release("1.5.33", &[other, &next])),
-            offer("1.5.33")
+            github_offer(pin, pinned_url, &github_release("99.0.0", &[other, &next])),
+            offer("99.0.0")
         );
         // The release lacks this platform's archive: Custom install would 404.
         assert_eq!(
-            github_offer(pin, pinned_url, &github_release("1.5.33", &[other])),
+            github_offer(pin, pinned_url, &github_release("99.0.0", &[other])),
             None
         );
         // Not newer than the pin.
@@ -848,14 +862,14 @@ mod tests {
         );
         // A tag that is not the version in the asset's path.
         assert_eq!(
-            github_offer(pin, pinned_url, &github_release("1.5.34", &[&next])),
+            github_offer(pin, pinned_url, &github_release("99.0.1", &[&next])),
             None
         );
         // Drafts and prereleases are never offered.
-        let mut pre = github_release("1.5.33", &[&next]);
+        let mut pre = github_release("99.0.0", &[&next]);
         pre.prerelease = true;
         assert_eq!(github_offer(pin, pinned_url, &pre), None);
-        let mut draft = github_release("1.5.33", &[&next]);
+        let mut draft = github_release("99.0.0", &[&next]);
         draft.draft = true;
         assert_eq!(github_offer(pin, pinned_url, &draft), None);
     }

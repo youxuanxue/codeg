@@ -71,6 +71,7 @@ vi.mock("@/lib/transport", () => ({
 }))
 vi.mock("@/lib/relay/embedded", () => ({
   isRelayEmbedded: () => runtime.embedded,
+  isReachedThroughRelay: () => runtime.embedded,
 }))
 
 import { StatusBarRemoteAccess } from "./status-bar-remote-access"
@@ -133,6 +134,7 @@ function relayStatus(overrides: Partial<RelayStatus> = {}): RelayStatus {
     srn: { signedIn: true, needsScope: false, displayName: "me" },
     links: [link({ enabled: false, state: "off" })],
     maxOwnRelays: 5,
+    useProxy: true,
     clockSkewSecs: null,
     onlineDevices: 0,
     pairing: null,

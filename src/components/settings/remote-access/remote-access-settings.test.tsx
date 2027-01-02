@@ -38,6 +38,7 @@ vi.mock("@/lib/api", () => ({
 // Unanswered calls resolve to `undefined`, which the page only awaits.
 const relayApi = vi.hoisted(() => ({
   setRelaySrnEnabled: vi.fn<(enabled: boolean) => Promise<unknown>>(),
+  setRelayUseProxy: vi.fn<(enabled: boolean) => Promise<unknown>>(),
   addOwnRelay: vi.fn<(p: { link: string }) => Promise<unknown>>(),
   updateOwnRelay: vi.fn<(p: unknown) => Promise<unknown>>(),
   removeOwnRelay: vi.fn<(id: string) => Promise<void>>(),
@@ -47,6 +48,8 @@ const relayApi = vi.hoisted(() => ({
   setSrnRegion: vi.fn<(regionId: string) => Promise<unknown>>(),
   refreshSrnRegions: vi.fn<() => Promise<unknown>>(),
   measureSrnRegions: vi.fn<() => Promise<unknown>>(),
+  getSrnAccountAutoApprove: vi.fn<() => Promise<boolean>>(),
+  setSrnAccountAutoApprove: vi.fn<(enabled: boolean) => Promise<boolean>>(),
   removeDirectDevice: vi.fn<(id: number) => Promise<void>>(),
   removeAllDirectDevices: vi.fn<() => Promise<unknown>>(),
 }))
@@ -90,6 +93,7 @@ vi.mock("@/lib/remote-access/use-remote-access", () => ({
 }))
 vi.mock("@/lib/relay/embedded", () => ({
   isRelayEmbedded: () => env.embedded,
+  isReachedThroughRelay: () => env.embedded,
 }))
 vi.mock("@/lib/transport", () => ({
   isDesktop: () => env.desktop,
@@ -180,6 +184,7 @@ function relay(overrides: Partial<RelayStatus> = {}): RelayStatus {
     srn: { signedIn: true, needsScope: false, displayName: "xggz" },
     links: [srnLink()],
     maxOwnRelays: 5,
+    useProxy: true,
     clockSkewSecs: null,
     onlineDevices: 0,
     pairing: null,
@@ -235,6 +240,7 @@ beforeEach(() => {
   api.startWebServer.mockResolvedValue(info())
   api.stopWebServer.mockResolvedValue(undefined)
   api.probeWebServicePort.mockResolvedValue({ port: 3080, state: "free" })
+  relayApi.getSrnAccountAutoApprove.mockResolvedValue(false)
 })
 
 describe("RemoteAccessSettings — status card", () => {
@@ -524,6 +530,49 @@ describe("RemoteAccessSettings — relays", () => {
       expect(relayApi.setRelaySrnEnabled).toHaveBeenCalledWith(false)
     )
     await waitFor(() => expect(env.refreshRelay).toHaveBeenCalled())
+  })
+
+  /** Off by default; turning it on says what it costs right beside it. */
+  it("lets the SpaceRing account's devices in without asking once turned on", async () => {
+    env.relayStatus = relay({
+      links: [srnLink({ enabled: true, state: "online", tier: "free" })],
+    })
+    relayApi.setSrnAccountAutoApprove.mockResolvedValue(true)
+    mount()
+
+    expand("SpaceRing relay settings")
+    const toggle = screen.getByRole("switch", {
+      name: "Devices signed in to the same SpaceRing account don't need confirmation",
+    })
+    await waitFor(() => expect(toggle).not.toBeDisabled())
+    expect(toggle).not.toBeChecked()
+    expect(
+      screen.getByText(/If someone takes over your SpaceRing account/)
+    ).toBeInTheDocument()
+
+    fireEvent.click(toggle)
+    await waitFor(() =>
+      expect(relayApi.setSrnAccountAutoApprove).toHaveBeenCalledWith(true)
+    )
+    await waitFor(() => expect(toggle).toBeChecked())
+  })
+
+  it("switches whether relays are reached through the network proxy", async () => {
+    relayApi.setRelayUseProxy.mockResolvedValue(
+      relay({ enabled: false, useProxy: false })
+    )
+    mount()
+
+    const toggle = screen.getByRole("switch", {
+      name: "Reach relays through the network proxy",
+    })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    await waitFor(() =>
+      expect(relayApi.setRelayUseProxy).toHaveBeenCalledWith(false)
+    )
+    await waitFor(() => expect(env.refreshRelay).toHaveBeenCalled())
+    await waitFor(() => expect(toggle).not.toBeDisabled())
   })
 
   it("says in words why a self-hosted relay was not added", async () => {

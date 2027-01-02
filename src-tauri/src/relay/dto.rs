@@ -99,6 +99,9 @@ pub struct RelayStatus {
     pub srn: RelaySrnAccount,
     pub links: Vec<RelayLinkStatus>,
     pub max_own_relays: u32,
+    /// Whether this computer reaches its relays through its proxy settings
+    /// (`false`: always directly).
+    pub use_proxy: bool,
     pub online_devices: u32,
     pub pairing: Option<RelayPairing>,
     /// Present even while SpaceRing is off, so the region dialog shown when
@@ -225,6 +228,20 @@ pub struct RelayDevice {
     pub excluded_from: Vec<RelayDeviceExclusion>,
     /// The device has a live (not expired) push subscription.
     pub push: bool,
+    /// The phone's device group: its direct-access device has the same one
+    /// (`web::device_groups`). Null when it is the only one of its phone.
+    pub group: Option<String>,
+}
+
+/// How a device asking to be let in through a relay came: with the QR
+/// code's pairing secret (`pair`, both sides show a code to compare), or
+/// with a SpaceRing pairing ticket of the account this computer's relay
+/// login is for (`account`, protocol §8.5: nothing to compare).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalSource {
+    Pair,
+    Account,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,7 +252,10 @@ pub struct RelayApprovalRequest {
     pub user_agent: String,
     pub relay_id: String,
     pub relay_name: String,
-    pub sas: String,
+    pub source: ApprovalSource,
+    /// The six-digit code both sides show; pairings by QR code only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas: Option<String>,
     /// Unix ms.
     pub expires_at: i64,
     pub no_capacity: bool,
@@ -293,6 +313,7 @@ mod tests {
             },
             links: vec![link()],
             max_own_relays: 5,
+            use_proxy: true,
             online_devices: 1,
             pairing: Some(RelayPairing {
                 link: "https://relay.codeg.app/#pair=x".into(),
@@ -353,6 +374,7 @@ mod tests {
                     "tier": "free", "region": null, "shell": true
                 }],
                 "maxOwnRelays": 5,
+                "useProxy": true,
                 "onlineDevices": 1,
                 "pairing": {
                     "link": "https://relay.codeg.app/#pair=x",
@@ -436,6 +458,7 @@ mod tests {
                 reason: RelayExclusionReason::OverLimit,
             }],
             push: true,
+            group: Some("g".into()),
         };
         assert_eq!(
             serde_json::to_value(&device).unwrap(),
@@ -444,7 +467,7 @@ mod tests {
                 "lastSeenAt": null, "online": false, "viaRelayId": null,
                 "lastRelayId": "own-1",
                 "excludedFrom": [{"relayId": "srn", "reason": "over_limit"}],
-                "push": true
+                "push": true, "group": "g"
             })
         );
         let approval = RelayApprovalRequest {
@@ -453,7 +476,8 @@ mod tests {
             user_agent: "UA".into(),
             relay_id: "own-2".into(),
             relay_name: "Home".into(),
-            sas: "012345".into(),
+            source: ApprovalSource::Pair,
+            sas: Some("012345".into()),
             expires_at: 9,
             no_capacity: true,
         };
@@ -461,10 +485,19 @@ mod tests {
             serde_json::to_value(&approval).unwrap(),
             json!({
                 "id": "a", "deviceName": "Phone", "userAgent": "UA",
-                "relayId": "own-2", "relayName": "Home", "sas": "012345",
-                "expiresAt": 9, "noCapacity": true
+                "relayId": "own-2", "relayName": "Home", "source": "pair",
+                "sas": "012345", "expiresAt": 9, "noCapacity": true
             })
         );
+        // An account pairing has no code to compare.
+        let account = RelayApprovalRequest {
+            source: ApprovalSource::Account,
+            sas: None,
+            ..approval
+        };
+        let value = serde_json::to_value(&account).unwrap();
+        assert_eq!(value["source"], json!("account"));
+        assert!(value.get("sas").is_none());
         assert_eq!(
             serde_json::to_value(RelayApprovalResolved { id: "a".into() }).unwrap(),
             json!({"id": "a"})

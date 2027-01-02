@@ -20,6 +20,7 @@ import { personalAgentNoticeAct } from "@/lib/api"
 import type { MessageCheckVerdict } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
+import { useMatterError } from "./matter-text"
 import type { MessageItem } from "./message-items"
 import { MessageRow } from "./message-row"
 import { useSessionLinkOpener } from "./session-link"
@@ -65,6 +66,7 @@ function withoutVerdict(marked: string): string | null {
 
 export function CheckCard({ item }: { item: NoticeItem }) {
   const t = useTranslations("MessageCheck")
+  const errorText = useMatterError()
   const botId = useBotId()
   const { dispatchById } = usePersonalAgent()
   const { readOnly } = usePageScope()
@@ -131,7 +133,7 @@ export function CheckCard({ item }: { item: NoticeItem }) {
     try {
       await personalAgentNoticeAct(id, "recheck", botId)
     } catch (e) {
-      setFailed(e instanceof Error ? e.message : String(e))
+      setFailed(errorText(e))
     } finally {
       setBusy(false)
     }
@@ -174,7 +176,7 @@ export function CheckCard({ item }: { item: NoticeItem }) {
               <span
                 data-pa-check-chip={verdict}
                 className={cn(
-                  "inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-2 text-[0.6875rem] font-medium",
+                  "inline-flex h-5 shrink-0 items-center gap-1 rounded-4xl px-2 text-[0.6875rem] font-medium",
                   TONE[verdict]
                 )}
               >

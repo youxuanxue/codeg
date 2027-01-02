@@ -138,16 +138,23 @@ function defaultLevelOf(
   return levels.includes("high") ? "high" : levels[0]
 }
 
-/** The levels Antigravity's own Google catalog gives these models
- *  (`agy acp` 1.5.19/1.5.20), filled in when such a model is added. */
+/** The levels Antigravity's own Google catalog gives these models (`agy acp`
+ *  1.6.7), filled in when such a model is added. Only models in
+ *  {@link SPLIT_VERIFIED}: its `gemini-3.1-pro` (low, high) is not one. */
 const KNOWN_LEVELS: Record<string, AntigravityLevel[]> = {
+  "gemini-4-neon": ["low", "medium", "high", "xhigh"],
   "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+  "gemini-4-carbon": ["low", "medium", "high"],
+  "gemini-4-argon": ["low", "medium", "high"],
   "gemini-3.8-flash": ["low", "medium", "high"],
+  "gemini-3.7-flash": ["low", "medium", "high"],
+  "gemini-3.6-flash": ["low", "medium", "high"],
 }
 
-/** The models `agy acp` 1.5.20–1.5.32 sends as base id + level. For any
- *  other id it sends the suffixed variant itself (`<id>-high`), which a
- *  gateway is unlikely to know. */
+/** The models `agy acp` 1.5.20–1.6.7 sends as base id + level. For
+ *  another id it sends the suffixed variant itself (`<id>-high`), which a
+ *  gateway is unlikely to know, or, for `gemini-3.1-pro`,
+ *  `gemini-3.1-pro-preview` at medium effort with `high` picked. */
 const SPLIT_VERIFIED = new Set([
   "gemini-3.6-flash",
   "gemini-3.7-flash",
@@ -314,7 +321,7 @@ export function AntigravityModelLevelsEditor({
                       <button
                         aria-pressed={on}
                         className={cn(
-                          "h-6 rounded-full border px-2.5 text-2xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+                          "h-6 rounded-4xl border px-2.5 text-2xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
                           on
                             ? "border-primary bg-primary/10 text-foreground"
                             : "text-muted-foreground hover:text-foreground"

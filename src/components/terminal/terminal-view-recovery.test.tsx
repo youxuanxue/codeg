@@ -1,4 +1,11 @@
-import { act, render, waitFor } from "@testing-library/react"
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
 import { useState } from "react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { TerminalView } from "./terminal-view"
@@ -12,6 +19,7 @@ const h = vi.hoisted(() => ({
   disposed: 0,
   snapshot: vi.fn(),
   spawn: vi.fn(),
+  settings: vi.fn(),
   kill: vi.fn(async () => {}),
   write: vi.fn(async () => {}),
   resize: vi.fn(async () => {}),
@@ -35,6 +43,7 @@ vi.mock("next-intl", () => ({
       : key,
 }))
 vi.mock("@/lib/api", () => ({
+  getSystemTerminalSettings: h.settings,
   terminalSnapshot: h.snapshot,
   terminalSpawn: h.spawn,
   terminalWrite: h.write,
@@ -75,7 +84,6 @@ vi.mock("@/components/terminal/terminal-link-menu", () => ({
   TerminalLinkMenu: () => null,
   terminalLinkClickOpensMenu: () => false,
 }))
-vi.mock("@/components/terminal/term-keybar", () => ({ TermKeybar: () => null }))
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     constructor() {
@@ -87,6 +95,9 @@ vi.mock("@xterm/xterm", () => ({
       addon.activate?.(this)
     }
     open() {}
+    paste(text: string) {
+      h.onData?.(text)
+    }
     attachCustomKeyEventHandler() {}
     onData(cb: (data: string) => void) {
       h.onData = cb
@@ -180,6 +191,8 @@ describe("TerminalView recovery", () => {
     })
     h.spawn.mockReset()
     h.spawn.mockResolvedValue("terminal-1")
+    h.settings.mockReset()
+    h.settings.mockResolvedValue({ default_shell: null })
     h.kill.mockClear()
     h.write.mockClear()
     h.resize.mockClear()
@@ -192,6 +205,43 @@ describe("TerminalView recovery", () => {
     h.handlers.clear()
     h.waitForRegistration = null
     h.ready = null
+  })
+
+  it("accepts native paste in the mobile field and sends it only on confirmation", async () => {
+    render(<TerminalView {...props} keybarVisible />)
+    const paste = await screen.findByRole("button", { name: "paste" })
+    fireEvent.pointerDown(screen.getByRole("button", { name: "ctrl" }))
+    fireEvent.click(paste)
+
+    const dialog = screen.getByRole("dialog", { name: "pasteTitle" })
+    const field = within(dialog).getByRole("textbox")
+    const payload = "printf 'first'\nprintf 'second'"
+    fireEvent.change(field, { target: { value: payload } })
+    expect(h.write).not.toHaveBeenCalled()
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "pasteTitle" }))
+    expect(h.write).toHaveBeenCalledExactlyOnceWith("terminal-1", payload)
+  })
+
+  it("does not send a pending mobile paste into a replacement PTY", async () => {
+    h.snapshot.mockResolvedValueOnce(snapshot("before", 2))
+    render(<TerminalView {...props} attach keybarVisible />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "paste" }))
+    const dialog = screen.getByRole("dialog", { name: "pasteTitle" })
+    fireEvent.change(within(dialog).getByRole("textbox"), {
+      target: { value: "echo from the old process" },
+    })
+
+    h.snapshot.mockResolvedValueOnce({
+      ...snapshot("replacement", 1),
+      generation: "replacement-generation",
+    })
+    act(() => h.ready?.())
+    await waitFor(() => expect(h.writes).toContain("replacement"))
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "pasteTitle" }))
+    expect(h.write).not.toHaveBeenCalled()
   })
 
   it("restores a live PTY, filters old-generation events, and fills WS gaps from a snapshot", async () => {
@@ -494,6 +544,71 @@ describe("TerminalView recovery", () => {
     )
     expect(h.snapshot).toHaveBeenCalledTimes(2)
     view.unmount()
+  })
+
+  it("launches a canvas card in the default shell picked in Settings", async () => {
+    // The card names no shell of its own; without the lookup the backend falls
+    // back to the system's (cmd on Windows), whatever the user picked.
+    h.settings.mockResolvedValue({ default_shell: "pwsh.exe" })
+    const view = render(<TerminalView {...props} attach lookUpDefaultShell />)
+    await waitFor(() =>
+      expect(h.spawn).toHaveBeenCalledExactlyOnceWith(
+        "/tmp",
+        "pwsh.exe",
+        undefined,
+        "terminal-1"
+      )
+    )
+    view.unmount()
+  })
+
+  it("spawns a panel tab without stopping to look up a shell", async () => {
+    // A wait between the missing snapshot and the spawn would let another
+    // mount's command start and finish meanwhile, then run it a second time.
+    const view = render(
+      <TerminalView {...props} attach initialCommand="echo once" />
+    )
+    await waitFor(() => expect(h.spawn).toHaveBeenCalledTimes(1))
+    expect(h.settings).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it("launches the shell it was given without asking for the default", async () => {
+    h.settings.mockResolvedValue({ default_shell: "pwsh.exe" })
+    const view = render(
+      <TerminalView {...props} shell="/bin/zsh" attach lookUpDefaultShell />
+    )
+    await waitFor(() => expect(h.spawn).toHaveBeenCalledTimes(1))
+    expect(h.spawn.mock.calls[0][1]).toBe("/bin/zsh")
+    expect(h.settings).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it("still opens a terminal when the default shell cannot be read", async () => {
+    h.settings.mockRejectedValue(new Error("offline"))
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {})
+    const view = render(<TerminalView {...props} attach lookUpDefaultShell />)
+    await waitFor(() => expect(h.spawn).toHaveBeenCalledTimes(1))
+    expect(h.spawn.mock.calls[0][1]).toBeUndefined()
+    view.unmount()
+    logged.mockRestore()
+  })
+
+  it("launches nothing when it goes away while the default shell is looked up", async () => {
+    let answer!: (settings: { default_shell: string | null }) => void
+    h.settings.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        })
+    )
+    const view = render(<TerminalView {...props} attach lookUpDefaultShell />)
+    await waitFor(() => expect(h.settings).toHaveBeenCalledTimes(1))
+    view.unmount()
+    await act(async () => {
+      answer({ default_shell: "pwsh.exe" })
+    })
+    expect(h.spawn).not.toHaveBeenCalled()
   })
 
   it("retains completed output and its exit code", async () => {

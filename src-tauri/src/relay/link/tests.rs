@@ -9,8 +9,8 @@ use hyper_util::client::proxy::matcher::Matcher;
 use tokio::sync::mpsc;
 
 use super::control::{
-    control_config, dial_with, parse_retry_after, CredKind, DialFailure, Fail, Retry, HOST_CAPS,
-    REPLACED_MESSAGE, REPLACED_RETRY_MESSAGE,
+    control_config, dial_with, hello_caps, parse_retry_after, CredKind, DialFailure, Fail, Retry,
+    HOST_CAPS, REPLACED_MESSAGE, REPLACED_RETRY_MESSAGE,
 };
 use super::fake_relay::{closed_origin, not_found_server, v1_body, Auth, FakeRelay, Seen};
 use super::probe::parse_info;
@@ -39,6 +39,7 @@ fn spawn_link(
             id: "own-1".into(),
             origin: origin.to_string(),
             credential,
+            use_proxy: true,
         },
         new_identity(),
         events_tx,
@@ -270,12 +271,15 @@ async fn live_changes_and_relay_frames() {
             ticket: got_ticket,
             kind,
             tag,
+            account,
         } => {
             assert_eq!(link_id, "own-1");
             assert_eq!(got_conn, conn_id);
             assert_eq!(got_ticket, ticket);
             assert_eq!(kind, ConnKind::Resume);
             assert_eq!(tag.as_deref(), Some("tag-1"));
+            // A self-hosted relay's login is no SpaceRing account's.
+            assert_eq!(account, None);
         }
         other => panic!("expected conn.open, got {other:?}"),
     }
@@ -547,8 +551,7 @@ fn srn_link(
     Arc<SrnTokenSource>,
 ) {
     let source = Arc::new(
-        SrnTokenSource::with_account(account, new_identity(), "Mac", false)
-            .with_relay_suffix("127.0.0.1"),
+        SrnTokenSource::with_account(account, new_identity(), "Mac", false).with_loopback_relays(),
     );
     let (link, events) = spawn_link(&relay.origin, LinkCredential::Srn(source.clone()));
     (link, events, source)
@@ -602,6 +605,45 @@ async fn an_srn_login_is_refreshed_at_the_tokens_refresh_time() {
     assert_eq!(account.token_calls(), 2);
 }
 
+/// A compact JWS whose claims are `claims` (unsigned: the fake relay takes
+/// any token).
+fn token_with_claims(claims: serde_json::Value) -> String {
+    format!("e30.{}.c2ln", b64u_encode(claims.to_string()))
+}
+
+#[tokio::test]
+async fn a_device_on_an_srn_link_comes_with_the_account_of_its_login() {
+    let mut relay = FakeRelay::start(Auth::Srn).await;
+    let account = Arc::new(FakeAccount::signed_in(1234));
+    let issued = token_with_claims(serde_json::json!({ "sub": "1234", "iat": unix_now() }));
+    account.set_fallback(token_answer(&issued, unix_now() + 900));
+    let (_link, mut events, _source) = srn_link(&relay, account);
+    wait_state(&mut events, is_online).await;
+    relay.wait_seen(|seen| matches!(seen, Seen::Login(_))).await;
+
+    let conn_id = b64u_encode([3u8; 16]);
+    relay.send(&RelayToHost::ConnOpen {
+        conn_id: conn_id.clone(),
+        ticket: b64u_encode([4u8; 32]),
+        kind: ConnKind::Account,
+        tag: None,
+    });
+    loop {
+        if let LinkEvent::ConnOpen {
+            conn_id: got,
+            kind,
+            account,
+            ..
+        } = next_event(&mut events).await
+        {
+            assert_eq!(got, conn_id);
+            assert_eq!(kind, ConnKind::Account);
+            assert_eq!(account.as_deref(), Some("1234"));
+            break;
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_srn_sign_out_stops_before_dialing() {
     let relay = FakeRelay::start(Auth::Srn).await;
@@ -620,15 +662,17 @@ async fn an_srn_sign_out_stops_before_dialing() {
 }
 
 #[tokio::test]
-async fn an_srn_token_goes_only_to_a_spacering_relay() {
+async fn an_srn_token_never_goes_out_in_the_clear() {
     let relay = FakeRelay::start(Auth::Srn).await;
     let account = Arc::new(FakeAccount::signed_in(1234));
     account.set_fallback(token_answer("tok-1", unix_now() + 900));
-    // The link's loopback relay is outside this suffix.
-    let source = Arc::new(
-        SrnTokenSource::with_account(account.clone(), new_identity(), "Mac", false)
-            .with_relay_suffix("relay.test"),
-    );
+    // The link's relay is a plain HTTP one, which this source does not allow.
+    let source = Arc::new(SrnTokenSource::with_account(
+        account.clone(),
+        new_identity(),
+        "Mac",
+        false,
+    ));
     let (link, mut events) = spawn_link(&relay.origin, LinkCredential::Srn(source));
     let state = wait_state(&mut events, |state| connecting_error(state).is_some()).await;
     let error = connecting_error(&state).unwrap();
@@ -662,7 +706,7 @@ async fn a_refused_srn_token_is_fetched_again() {
 async fn probe_accepts_a_working_relay() {
     let key = new_key();
     let relay = FakeRelay::start(Auth::AccessKey(key.clone())).await;
-    let ok = probe_own_relay(&relay.origin, &key).await.unwrap();
+    let ok = probe_own_relay(&relay.origin, &key, true).await.unwrap();
     assert_eq!(ok.origin, relay.origin);
     assert_eq!(ok.limits, Limits::ACCESS_KEY_DEFAULT);
     assert!(ok.shell);
@@ -677,31 +721,31 @@ async fn probe_reports_each_problem() {
     let key = new_key();
     let relay = FakeRelay::start(Auth::AccessKey(key.clone())).await;
     assert_eq!(
-        probe_own_relay(&relay.origin, &new_key())
+        probe_own_relay(&relay.origin, &new_key(), true)
             .await
             .unwrap_err(),
         OwnRelayProblem::KeyRejected
     );
     assert_eq!(
-        probe_own_relay("ftp://relay.example.com", &key)
+        probe_own_relay("ftp://relay.example.com", &key, true)
             .await
             .unwrap_err(),
         OwnRelayProblem::InvalidLink
     );
     assert_eq!(
-        probe_own_relay(&relay.origin, "not-a-key")
+        probe_own_relay(&relay.origin, "not-a-key", true)
             .await
             .unwrap_err(),
         OwnRelayProblem::InvalidLink
     );
     assert_eq!(
-        probe_own_relay("http://relay.example.com", &key)
+        probe_own_relay("http://relay.example.com", &key, true)
             .await
             .unwrap_err(),
         OwnRelayProblem::NotHttps
     );
     assert_eq!(
-        probe_own_relay(&closed_origin().await, &key)
+        probe_own_relay(&closed_origin().await, &key, true)
             .await
             .unwrap_err(),
         OwnRelayProblem::Unreachable
@@ -709,38 +753,50 @@ async fn probe_reports_each_problem() {
 
     relay.set_v1(404, "");
     assert_eq!(
-        probe_own_relay(&relay.origin, &key).await.unwrap_err(),
+        probe_own_relay(&relay.origin, &key, true)
+            .await
+            .unwrap_err(),
         OwnRelayProblem::NotARelay
     );
     relay.set_v1(302, "");
     assert_eq!(
-        probe_own_relay(&relay.origin, &key).await.unwrap_err(),
+        probe_own_relay(&relay.origin, &key, true)
+            .await
+            .unwrap_err(),
         OwnRelayProblem::NotARelay
     );
     relay.set_v1(200, "<html></html>");
     assert_eq!(
-        probe_own_relay(&relay.origin, &key).await.unwrap_err(),
+        probe_own_relay(&relay.origin, &key, true)
+            .await
+            .unwrap_err(),
         OwnRelayProblem::NotARelay
     );
     relay.set_v1(503, "");
     assert_eq!(
-        probe_own_relay(&relay.origin, &key).await.unwrap_err(),
+        probe_own_relay(&relay.origin, &key, true)
+            .await
+            .unwrap_err(),
         OwnRelayProblem::Unreachable
     );
     relay.set_v1(200, &v1_body(2, &["access-key"], "access-key"));
     assert_eq!(
-        probe_own_relay(&relay.origin, &key).await.unwrap_err(),
+        probe_own_relay(&relay.origin, &key, true)
+            .await
+            .unwrap_err(),
         OwnRelayProblem::UnsupportedVersion
     );
     relay.set_v1(200, &v1_body(1, &["srn-token", "shell"], "srn"));
     assert_eq!(
-        probe_own_relay(&relay.origin, &key).await.unwrap_err(),
+        probe_own_relay(&relay.origin, &key, true)
+            .await
+            .unwrap_err(),
         OwnRelayProblem::NoAccessKeyMode
     );
 
     let (origin, _server) = not_found_server().await;
     assert_eq!(
-        probe_own_relay(&origin, &key).await.unwrap_err(),
+        probe_own_relay(&origin, &key, true).await.unwrap_err(),
         OwnRelayProblem::NotARelay
     );
 }
@@ -1014,6 +1070,21 @@ fn link_errors_and_credentials_do_not_print_secrets() {
     assert_eq!(error.clone().with_retry_after(wait).retry_after, Some(wait));
     assert_eq!(error.to_string(), "other: detail");
     assert_eq!(LinkError::new(error_code::OTHER, "").to_string(), "other");
+}
+
+#[test]
+fn only_spacering_logins_offer_account_pairing() {
+    let srn = hello_caps(&Credential::Srn {
+        token: "t".into(),
+    });
+    let own = hello_caps(&Credential::AccessKey {
+        key: "crk_x".into(),
+    });
+    // The four of every login, in their order, then `account`.
+    assert_eq!(own, HOST_CAPS.map(str::to_string).to_vec());
+    assert_eq!(&srn[..HOST_CAPS.len()], own.as_slice());
+    assert_eq!(srn.len(), HOST_CAPS.len() + 1);
+    assert_eq!(srn.last().map(String::as_str), Some("account"));
 }
 
 #[test]

@@ -56,11 +56,11 @@ const SHELL_PATH = "/index.html"
 
 // Stored at install, before this worker can answer anything. The root shell
 // is what a route without a document of its own falls back to, and the root
-// page redirects to /workspace or /login (src/app/page.tsx). Those two must
-// be cached whenever the shell is: offline, the redirect's client-side
+// page redirects to /workspace, /mobile (a phone) or /login
+// (src/app/page.tsx). Those must be cached whenever the shell is: offline, the redirect's client-side
 // fetch fails and Next falls back to a full navigation, which would land
 // back on the shell — a reload loop for as long as the server is away.
-const BOOT_DOCUMENTS = [SHELL_PATH, "/workspace", "/login"]
+const BOOT_DOCUMENTS = [SHELL_PATH, "/workspace", "/mobile", "/login"]
 
 // Same-origin GETs under these prefixes may be cached: Next's hashed
 // export output, the bundled Monaco under public/vs, and the app's own
@@ -133,6 +133,33 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(cacheFirst(event, url.pathname))
   }
 })
+
+// A notification the page posted through this worker, where the browser has
+// no other way (src/lib/notification.ts). Unlike one the page constructs
+// itself, clicking it does nothing unless the worker does it.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close()
+  event.waitUntil(openApp(event.notification.data))
+})
+
+// `data` is null, or what the page wants done with the click
+// (NotificationClickData): `message` for the window that is focused, `url`
+// for a new one.
+async function openApp(data) {
+  const windows = await self.clients.matchAll({
+    type: "window",
+    includeUncontrolled: true,
+  })
+  // The most recently focused window comes first. A frame inside one (a file
+  // preview) is not the app.
+  const client = windows.find(({ frameType }) => frameType !== "nested")
+  if (!client) {
+    await self.clients.openWindow(data?.url ?? "/")
+    return
+  }
+  await client.focus()
+  if (data?.message) client.postMessage(data.message)
+}
 
 async function seedRelease() {
   // New bytes under the active worker's own URL come from the browser's

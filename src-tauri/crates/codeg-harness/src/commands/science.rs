@@ -9,8 +9,8 @@
 //! Extraction, linking and status go through the skills engine
 //! (`crate::skills`), exactly as for Experts; what is Science's own is its
 //! `SCIENCE_BUNDLE`, its manifest `.manifest.science.json` (so it never
-//! clobbers experts' `.manifest.json`), its `supported_agents`, and four extra
-//! `science.toml` fields (featured/accent/needs_key/needs_env). Link statuses
+//! clobbers experts' `.manifest.json`), its `supported_agents`, and two extra
+//! `science.toml` fields (needs_key/needs_env). Link statuses
 //! reuse the Experts DTOs, so they serialize identically and the frontend
 //! enablement merge stays uniform.
 
@@ -110,11 +110,6 @@ pub struct ScienceMetadata {
     pub category: String,
     pub icon: Option<String>,
     pub sort_order: i32,
-    /// Surface as a card in the new-session "Scientific Research" tab.
-    pub featured: bool,
-    /// Color key indexing the literal ACCENTS map in quick-actions.tsx
-    /// (featured cards only).
-    pub accent: Option<String>,
     /// The skill's primary workflow requires an external API key.
     pub needs_key: bool,
     /// The skill ships scripts that may need a Python/uv environment.
@@ -158,10 +153,6 @@ struct ScienceTomlEntry {
     #[serde(default)]
     sort_order: i32,
     #[serde(default)]
-    featured: bool,
-    #[serde(default)]
-    accent: Option<String>,
-    #[serde(default)]
     needs_key: bool,
     #[serde(default)]
     needs_env: bool,
@@ -201,8 +192,6 @@ fn load_bundled_metadata_inner() -> Result<Vec<ScienceMetadata>, ScienceError> {
             category: entry.category,
             icon: entry.icon,
             sort_order: entry.sort_order,
-            featured: entry.featured,
-            accent: entry.accent,
             needs_key: entry.needs_key,
             needs_env: entry.needs_env,
             display_name: entry.display_name,
@@ -311,6 +300,7 @@ fn supported_agents() -> Vec<AgentType> {
         AgentType::ZCode,
         AgentType::Trae,
         AgentType::CommandCode,
+        AgentType::Copilot,
     ];
     // Custom agents that declared the shared skills store join the built-in
     // set — the same `skill_storage_spec` gate every skills surface uses, so
@@ -437,6 +427,7 @@ mod tests {
             source: Default::default(),
             version_probe: None,
             supports_mcp: true,
+            client_capabilities: Default::default(),
         };
         let agent = crate::models::agent::AgentType::custom("science-pack-agent").unwrap();
 
@@ -578,6 +569,10 @@ mod tests {
             expected.contains(&AgentType::CommandCode),
             "Command Code declares a skill store, so it is one of the columns"
         );
+        assert!(
+            expected.contains(&AgentType::Copilot),
+            "GitHub Copilot declares a skill store, so it is one of the columns"
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let whole_grid: Vec<AgentType> =
@@ -609,18 +604,5 @@ mod tests {
         // A representative experts id must not appear among science ids.
         assert!(!science_ids.contains("brainstorming"));
         assert!(!science_ids.contains("writing-plans"));
-    }
-
-    #[test]
-    fn every_featured_skill_has_an_accent() {
-        for m in bundled_metadata() {
-            if m.featured {
-                assert!(
-                    m.accent.as_deref().map(|a| !a.is_empty()).unwrap_or(false),
-                    "featured skill {} must declare an accent",
-                    m.id
-                );
-            }
-        }
     }
 }

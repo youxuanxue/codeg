@@ -1,6 +1,6 @@
 "use client"
 
-import { useContext } from "react"
+import { useContext, useMemo } from "react"
 import {
   AppearanceContext,
   ChatAnimationsContext,
@@ -11,6 +11,8 @@ import {
   readChatContentWidth,
 } from "@/lib/chat-content-width"
 import { resolveFontStack } from "@/lib/font-presets"
+import { DEFAULT_ISLAND_GAP, type IslandGap } from "@/lib/island-gap"
+import type { DecorRun } from "@/lib/theme-decor"
 
 export function useAppearance() {
   const ctx = useContext(AppearanceContext)
@@ -30,13 +32,6 @@ export function useThemeColor() {
 export function useZoomLevel() {
   const { zoomLevel, setZoomLevel } = useAppearance()
   return { zoomLevel, setZoomLevel }
-}
-
-/** 语义化包装：新会话欢迎页「模式选择区域」显示开关 */
-export function useWelcomeQuickActions() {
-  const { showWelcomeQuickActions, setShowWelcomeQuickActions } =
-    useAppearance()
-  return { showWelcomeQuickActions, setShowWelcomeQuickActions }
 }
 
 /** 聊天区域动画开关（设置页用）。 */
@@ -67,6 +62,23 @@ export function useChatContentWidth() {
       ctx?.previewChatContentWidth ?? applyChatContentWidth,
     /** The stored width as of now, not as of the last render. */
     getChatContentWidth: ctx?.getChatContentWidth ?? readChatContentWidth,
+  }
+}
+
+const noopSetIslandGap: (gap: IslandGap) => void = () => {}
+
+/**
+ * 工作区岛屿间距（工作区布局与外观设置页共用）。在 Provider 之外（测试、独立窗口）
+ * 回退为紧凑、设置为空操作，不抛错。
+ */
+export function useIslandGap(): {
+  islandGap: IslandGap
+  setIslandGap: (gap: IslandGap) => void
+} {
+  const ctx = useContext(AppearanceContext)
+  return {
+    islandGap: ctx ? ctx.islandGap : DEFAULT_ISLAND_GAP,
+    setIslandGap: ctx ? ctx.setIslandGap : noopSetIslandGap,
   }
 }
 
@@ -179,6 +191,54 @@ export function useCustomStyle() {
     customStyleSuppressed: suppressed,
     activeTokenOverrides,
   }
+}
+
+/** 扩展主题给新会话页的装饰，供 WelcomeStage 画出来。 */
+export function useThemeWelcome() {
+  return useAppearance().themeWelcome
+}
+
+/** 扩展主题的装饰画不出来时调用：整套装饰拿掉，只留配色。 */
+export function useThemeDecorFailed() {
+  return useAppearance().themeDecorFailed
+}
+
+/** 主题画在画布上的东西怎么跑：动不动，画不出来告诉谁。 */
+export function useThemeDecorRun(): DecorRun {
+  const { themeMotion: moving, themeDecorFailed: failed } = useAppearance()
+  return useMemo(() => ({ moving, failed }), [moving, failed])
+}
+
+/** 「主题场景」「主题动效」两个开关，和它们眼下管不管用。 */
+export function useThemeDecorSettings() {
+  const {
+    themeHasScene,
+    themeSceneEnabled,
+    setThemeSceneEnabled,
+    themeMotion,
+    setThemeMotion,
+    workspaceBgEnabled,
+  } = useAppearance()
+  return {
+    themeHasScene,
+    themeSceneEnabled,
+    setThemeSceneEnabled,
+    themeMotion,
+    setThemeMotion,
+    /** 用户自己的背景图开着，占了场景的位置。 */
+    sceneCovered: workspaceBgEnabled,
+  }
+}
+
+/** 扩展主题的场景，供 ThemeScene 画出来。 */
+export function useThemeScene() {
+  const { themeScene, setThemeSceneShown } = useAppearance()
+  return { themeScene, setThemeSceneShown }
+}
+
+/** 岛是否透出身后的东西：用户的背景图，或扩展主题的场景。 */
+export function useWorkspaceTranslucent(): boolean {
+  return useAppearance().workspaceTranslucent
 }
 
 /** Workspace 背景图片：启用开关、遮罩/模糊/填充/面板不透明度配置、以及已解析的

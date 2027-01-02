@@ -55,6 +55,7 @@ jobs:
               - 'browser-agent/**'
               - 'relay-shell/**'
               - 'src-tauri/apps/codeg-relay/shell/**'
+              - 'src-tauri/apps/codeg-mobile/launcher/**'
               - 'scripts/**/*.{js,mjs,cjs,ts}'
             rust:
               - '.github/workflows/test.yml'
@@ -65,6 +66,7 @@ jobs:
               - 'src/lib/pi-config.ts'
               - 'src/i18n/messages/en.json'
               - 'scripts/test-superpowers-skill-layouts.sh'
+              - 'scripts/test-install-stop.sh'
             local_deploy:
               - '.github/workflows/test.yml'
               - 'scripts/local-deploy.sh'
@@ -260,8 +262,8 @@ jobs:
         run: |
           sleep 1
           touch /tmp/cargo-incr-start
-          cargo test --locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --tests --bins --features codeg-history/test-utils,codeg-extension/test-utils
-          cargo clippy --locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --all-targets --features codeg-history/test-utils,codeg-extension/test-utils -- -D warnings
+          cargo test --locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --exclude codeg-mobile --exclude tauri-plugin-codeg-native --exclude tauri-plugin-codeg-secrets --tests --bins --features codeg-history/test-utils,codeg-extension/test-utils
+          cargo clippy --locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --exclude codeg-mobile --exclude tauri-plugin-codeg-native --exclude tauri-plugin-codeg-secrets --all-targets --features codeg-history/test-utils,codeg-extension/test-utils -- -D warnings
           python3 -c 'import glob, os, shutil; mark = os.path.getmtime("/tmp/cargo-incr-start"); [shutil.rmtree(d) for d in glob.glob("target/debug/incremental/*") if os.path.isdir(d) and max([os.path.getmtime(d)] + [os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs]) < mark]'
 
       - name: Workspace crate boundaries and tracing targets
@@ -269,6 +271,11 @@ jobs:
         run: |
           bash scripts/check-crate-boundaries.sh
           python3 scripts/check_tracing_targets.py
+
+      - name: Installer stop-script tests
+        run: |
+          CODEG_INSTALL_TEST_STRICT=1 bash scripts/test-install-stop.sh
+          sudo env CODEG_INSTALL_TEST_STRICT=1 bash scripts/test-install-stop.sh
 
   rust-desktop-cells:
     name: Rust desktop (${{ matrix.cell }})
