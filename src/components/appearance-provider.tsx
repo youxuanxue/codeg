@@ -4,6 +4,7 @@ import {
   createContext,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -37,8 +38,10 @@ import {
   STORAGE_KEY_THEME_COLOR,
   STORAGE_KEY_ZOOM_LEVEL,
   STORAGE_KEY_CHAT_ANIMATIONS,
+  STORAGE_KEY_THEME_MOTION,
+  STORAGE_KEY_THEME_SCENE,
   STORAGE_KEY_CHAT_CONTENT_WIDTH,
-  STORAGE_KEY_WELCOME_QUICK_ACTIONS,
+  STORAGE_KEY_ISLAND_GAP,
   STORAGE_KEY_UI_FONT,
   STORAGE_KEY_UI_FONT_CUSTOM,
   STORAGE_KEY_UI_FONT_STACK,
@@ -63,6 +66,7 @@ import {
   STORAGE_KEY_CUSTOM_CSS,
   STORAGE_KEY_CUSTOM_CSS_ENABLED,
   STORAGE_KEY_CUSTOM_STYLE_SUSPENDED,
+  engineIgnoresFixedBackground,
 } from "@/lib/appearance-script"
 import {
   applyCustomCss,
@@ -78,7 +82,20 @@ import {
   notifyExtensionThemeApplied,
   useExtensionTheme,
 } from "@/lib/extensions/declarative-contributions"
+import {
+  DEFAULT_ISLAND_GAP,
+  isIslandGap,
+  type IslandGap,
+} from "@/lib/island-gap"
 import { readableAccent } from "@/lib/readable-accent"
+import {
+  applyThemeDecor,
+  compileThemeDecor,
+  type DecorScene,
+  type DecorWelcome,
+  type ThemeDecor,
+} from "@/lib/theme-decor"
+import { isTauriRuntime } from "@/lib/transport/detect"
 import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
 import {
   isShortcutRecorderArmed,
@@ -109,17 +126,24 @@ import {
   scheduleAppearanceMirror,
 } from "@/lib/appearance-sync"
 
+/** 缩放档位落到 <html>：rem 基准字号，外加无单位的 --ui-zoom，给要「去掉缩放」的地方
+ *  用（画布板单位里的圆角，见 globals.css .canvas-board-units）。首帧由
+ *  appearance-script 做同样两件事。 */
+function applyZoomToRoot(zoom: number) {
+  const root = document.documentElement
+  root.style.fontSize = `${(16 * zoom) / 100}px`
+  root.style.setProperty("--ui-zoom", String(zoom / 100))
+}
+
 function syncTrafficLightPosition(zoom: number) {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
-    return
+  if (!isTauriRuntime()) return
   import("@/lib/tauri").then((t) =>
     t.updateTrafficLightPosition(zoom).catch(() => {})
   )
 }
 
 function syncAppearanceMode(mode: string) {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
-    return
+  if (!isTauriRuntime()) return
   import("@/lib/tauri").then((t) =>
     t.updateAppearanceMode(mode).catch(() => {})
   )
@@ -132,9 +156,6 @@ type AppearanceContextValue = {
   setThemeColor: (color: ThemeColor) => void
   zoomLevel: ZoomLevel
   setZoomLevel: (zoom: ZoomLevel) => void
-  /** 新会话欢迎页是否显示「模式选择区域」（QuickActions 快捷卡片），默认开启 */
-  showWelcomeQuickActions: boolean
-  setShowWelcomeQuickActions: (on: boolean) => void
   /** 聊天区域动画总开关，默认开启；关闭时 <html> 带 data-chat-animations="off" */
   chatAnimations: boolean
   setChatAnimations: (on: boolean) => void
@@ -151,6 +172,9 @@ type AppearanceContextValue = {
    * 宽度就结束时，手柄用它把已存的宽度放回 <html>。
    */
   getChatContentWidth: () => number | null
+  /** 工作区岛屿间距，默认适中；紧凑 / 宽松时 <html> 带 data-island-gap */
+  islandGap: IslandGap
+  setIslandGap: (gap: IslandGap) => void
   /** 界面字体（普通组件，驱动 --font-sans） */
   uiFont: FontSelection
   setUiFont: (id: string, custom?: string) => void
@@ -174,13 +198,13 @@ type AppearanceContextValue = {
   /** Workspace 背景图片总开关。关闭时不加载图片、不触发任何表面半透明。 */
   workspaceBgEnabled: boolean
   setWorkspaceBgEnabled: (on: boolean) => void
-  /** 暗化遮罩不透明度（朝 --background 的面纱，明暗自适配），0–0.9。 */
+  /** 面纱不透明度（朝所盖表面的底色：岛色 / 底色 / 窄屏的 --background），0–0.99。 */
   workspaceBgMaskOpacity: number
   setWorkspaceBgMaskOpacity: (v: number) => void
   /** 背景图片模糊半径（px），0–24。 */
   workspaceBgImageBlur: number
   setWorkspaceBgImageBlur: (v: number) => void
-  /** 结构性面板（侧栏/面板/标签条）不透明度，驱动 --ws-surface-alpha，0.3–1。 */
+  /** 结构性面板（侧栏/面板/标签条）不透明度，驱动 --ws-surface-alpha，0–1。 */
   workspaceBgPanelOpacity: number
   setWorkspaceBgPanelOpacity: (v: number) => void
   /** 背景图片填充模式（cover/contain/center/tile）。 */
@@ -225,6 +249,35 @@ type AppearanceContextValue = {
    */
   extensionTheme: string | null
   setExtensionTheme: (key: string | null) => void
+  /** 扩展主题能不能动，默认开；关掉只剩静止的画面。只存本机，和选中的主题一样。 */
+  themeMotion: boolean
+  setThemeMotion: (on: boolean) => void
+  /** 扩展主题的场景铺不铺，默认开；关掉只剩各组件的样子。只存本机。 */
+  themeSceneEnabled: boolean
+  setThemeSceneEnabled: (on: boolean) => void
+  /** 当前扩展主题有没有场景（明暗任一套）：没有的话上面两个开关不适用。 */
+  themeHasScene: boolean
+  /**
+   * 当前扩展主题在当前明暗模式下的场景（decor.scene）和它用到的图。没有、场景关着、
+   * 逃生舱开着，或用户开了自己的背景图时为 null —— 用户自己的图优先。
+   */
+  themeScene: { scene: DecorScene; art: ThemeDecor["art"] } | null
+  /** 当前主题给新会话页的装饰（decor.welcome）和它用到的图，场景铺在工作区里时才有。 */
+  themeWelcome: { welcome: DecorWelcome; art: ThemeDecor["art"] } | null
+  /** 当前扩展主题的装饰（明暗两套都在内），没有或已拿掉时为 undefined。扩展页面按它
+   *  自己的明暗编译一份（useFrameTheme）。 */
+  themeDecor: ThemeDecor | undefined
+  /**
+   * 当前主题的装饰画不出来（组件、动画帧里抛了错）：记一条日志，把整套装饰拿掉，
+   * 只留配色。换主题或扩展重新加载后是另一套装饰，会再试；函数也随之换一个。
+   */
+  themeDecorFailed: (error: unknown) => void
+  /** 当前主题给岛描了边或盖了东西：选中的标签要和岛接成一块（IslandSeam）。 */
+  themeIslandSeam: boolean
+  /** 场景是否正铺在工作区的岛下面，由 ThemeScene 挂载 / 卸载时写。 */
+  setThemeSceneShown: (shown: boolean) => void
+  /** 岛是否透出身后的东西：用户的背景图开着，或主题场景铺着。 */
+  workspaceTranslucent: boolean
 }
 
 export const AppearanceContext = createContext<AppearanceContextValue | null>(
@@ -251,13 +304,13 @@ function persist(key: string, value: string) {
     return
   }
   // 配置同步：外观偏好随配置快照走，用户改动时镜像到后端（见 lib/appearance-sync）。
-  if (isSyncedAppearanceKey(key)) scheduleAppearanceMirror()
+  if (isSyncedAppearanceKey(key)) scheduleAppearanceMirror([key])
 }
 
 /**
  * 只写本地、不镜像：启动时的缓存修正不是用户的改动。浏览器（服务器模式）只在
- * 用户改动时镜像，若这里也镜像，一个全新浏览器打开即会用它几乎为空的外观整份
- * 替换后端镜像，把别处设好的主题、CSS 等从下一次快照里抹掉。
+ * 用户改动时镜像，若这里也镜像，一个全新浏览器打开即会用它按默认字体算出的值
+ * 改掉别处设好的那一项。
  */
 function persistLocalOnly(key: string, value: string) {
   try {
@@ -323,6 +376,21 @@ function readNumber(
     return Number.isNaN(n) ? def : clampFn(n)
   } catch {
     return def
+  }
+}
+
+function readIslandGap(): IslandGap {
+  if (typeof document === "undefined") return DEFAULT_ISLAND_GAP
+  const raw = readStored(STORAGE_KEY_ISLAND_GAP)
+  return isIslandGap(raw) ? raw : DEFAULT_ISLAND_GAP
+}
+
+/** 与 inline 脚本同一约定：只有紧凑 / 宽松打属性，默认的适中即无属性（globals.css 的 :root）。 */
+function applyIslandGap(gap: IslandGap) {
+  if (gap === DEFAULT_ISLAND_GAP) {
+    document.documentElement.removeAttribute("data-island-gap")
+  } else {
+    document.documentElement.setAttribute("data-island-gap", gap)
   }
 }
 
@@ -433,11 +501,6 @@ export function AppearanceProvider({
       : DEFAULT_ZOOM_LEVEL
   })
 
-  // 新会话「模式选择区域」显示开关：默认开启，键缺失即回退为 true。
-  // QuickActions 仅在欢迎态客户端渲染，此处同步读 localStorage 不会造成首帧闪烁。
-  const [showWelcomeQuickActions, setShowWelcomeQuickActionsState] =
-    useState<boolean>(() => readBool(STORAGE_KEY_WELCOME_QUICK_ACTIONS, true))
-
   // 聊天区域动画开关：默认开启，键缺失即回退为 true。DOM 属性由 inline 脚本预置，
   // 这里的 effect 只负责让后续切换/跨窗口同步落到 <html>。
   const [chatAnimations, setChatAnimationsState] = useState<boolean>(() =>
@@ -450,6 +513,28 @@ export function AppearanceProvider({
       document.documentElement.setAttribute("data-chat-animations", "off")
     }
   }, [chatAnimations])
+
+  const [themeMotion, setThemeMotionState] = useState<boolean>(() =>
+    readBool(STORAGE_KEY_THEME_MOTION, true)
+  )
+  const [themeSceneEnabled, setThemeSceneEnabledState] = useState<boolean>(() =>
+    readBool(STORAGE_KEY_THEME_SCENE, true)
+  )
+  // 主题自己动的东西里用 CSS 写的那部分看这个属性；画布上的由 themeMotion 传下去。
+  useLayoutEffect(() => {
+    if (themeMotion) {
+      document.documentElement.removeAttribute("data-theme-motion")
+    } else {
+      document.documentElement.setAttribute("data-theme-motion", "off")
+    }
+  }, [themeMotion])
+
+  // 岛屿间距：DOM 属性由 inline 脚本预置，这里的 effect 只负责让后续切换/跨窗口
+  // 同步落到 <html>。
+  const [islandGap, setIslandGapState] = useState<IslandGap>(readIslandGap)
+  useEffect(() => {
+    applyIslandGap(islandGap)
+  }, [islandGap])
 
   // 聊天内容宽度：DOM 变量由 inline 脚本预置，这里持有状态供设置页回显。
   const [chatContentWidth, setChatContentWidthState] = useState<number | null>(
@@ -593,7 +678,7 @@ export function AppearanceProvider({
     if (zoomLevelRef.current === zoom) return
     zoomLevelRef.current = zoom
     setZoomLevelState(zoom)
-    document.documentElement.style.fontSize = `${(16 * zoom) / 100}px`
+    applyZoomToRoot(zoom)
     syncTrafficLightPosition(zoom)
     persist(STORAGE_KEY_ZOOM_LEVEL, String(zoom))
   }, [])
@@ -605,14 +690,24 @@ export function AppearanceProvider({
     [setZoomLevel]
   )
 
-  const setShowWelcomeQuickActions = useCallback((on: boolean) => {
-    setShowWelcomeQuickActionsState(on)
-    persist(STORAGE_KEY_WELCOME_QUICK_ACTIONS, on ? "1" : "0")
-  }, [])
-
   const setChatAnimations = useCallback((on: boolean) => {
     setChatAnimationsState(on)
     persist(STORAGE_KEY_CHAT_ANIMATIONS, on ? "1" : "0")
+  }, [])
+
+  const setThemeMotion = useCallback((on: boolean) => {
+    setThemeMotionState(on)
+    persist(STORAGE_KEY_THEME_MOTION, on ? "1" : "0")
+  }, [])
+
+  const setThemeSceneEnabled = useCallback((on: boolean) => {
+    setThemeSceneEnabledState(on)
+    persist(STORAGE_KEY_THEME_SCENE, on ? "1" : "0")
+  }, [])
+
+  const setIslandGap = useCallback((gap: IslandGap) => {
+    setIslandGapState(gap)
+    persist(STORAGE_KEY_ISLAND_GAP, gap)
   }, [])
 
   const setChatContentWidth = useCallback((px: number | null) => {
@@ -620,7 +715,7 @@ export function AppearanceProvider({
     setChatContentWidthState(px)
     commitChatContentWidth(px)
     // commitChatContentWidth 直接写 localStorage、不经 persist，这里补上镜像。
-    scheduleAppearanceMirror()
+    scheduleAppearanceMirror([STORAGE_KEY_CHAT_CONTENT_WIDTH])
   }, [])
 
   const setUiFont = useCallback((id: string, custom = "") => {
@@ -864,10 +959,20 @@ export function AppearanceProvider({
   // enabled + panelOpacity 的 DOM 单一同步点：属性驱动 globals.css 的半透明规则，
   // CSS 变量驱动面板不透明度。覆盖 mount / 重启后 re-enable / setter / 跨标签，确保
   // DOM 始终与 state 一致（inline 脚本只在首帧 enabled 时预置，之后由此接管）。
-  useEffect(() => {
+  //
+  // 主题的场景（ThemeScene）铺在岛下面时走同一套半透明规则，再标 data-theme-scene。
+  const [themeSceneShown, setThemeSceneShown] = useState(false)
+  const workspaceTranslucent = workspaceBgEnabled || themeSceneShown
+  useLayoutEffect(() => {
+    document.documentElement.toggleAttribute(
+      "data-theme-scene",
+      themeSceneShown
+    )
+  }, [themeSceneShown])
+  useLayoutEffect(() => {
     document.documentElement.setAttribute(
       "data-workspace-bg",
-      workspaceBgEnabled ? "on" : "off"
+      workspaceTranslucent ? "on" : "off"
     )
     if (workspaceBgEnabled) {
       document.documentElement.style.setProperty(
@@ -875,7 +980,30 @@ export function AppearanceProvider({
         String(workspaceBgPanelOpacity)
       )
     }
-  }, [workspaceBgEnabled, workspaceBgPanelOpacity])
+  }, [workspaceTranslucent, workspaceBgEnabled, workspaceBgPanelOpacity])
+
+  // The islands redraw the background image under themselves (globals.css
+  // `.island-bg::before`). Only a real blur takes the filter and the overhang
+  // it needs: a `blur(0px)` filter still costs a layer re-rasterised on
+  // every frame of a gap drag or a panel slide.
+  useEffect(() => {
+    document.documentElement.setAttribute(
+      "data-ws-blur",
+      workspaceBgImageBlur > 0 ? "on" : "off"
+    )
+  }, [workspaceBgImageBlur])
+
+  // Engines that ignore `background-attachment: fixed` (iOS / iPadOS) can't
+  // line an island's redraw up with the image under the window, so there the
+  // islands paint only their veil over the panel. The same over a theme's
+  // scene: its particles move, so there is no still image to redraw.
+  useLayoutEffect(() => {
+    if (themeSceneShown || engineIgnoresFixedBackground()) {
+      document.documentElement.setAttribute("data-fixed-bg", "off")
+    } else {
+      document.documentElement.removeAttribute("data-fixed-bg")
+    }
+  }, [themeSceneShown])
 
   // 背景图片异步从磁盘加载：仅在启用时拉取，未启用零开销。图片较大，晚到几十~
   // 几百 ms 只是装饰层淡入（底色是 --background），可接受。写/换/删与跨窗口同步复用
@@ -954,6 +1082,47 @@ export function AppearanceProvider({
     isDarkMode,
     extensionThemeTokens,
   ])
+
+  // 扩展主题的 decor：编译成一张样式表放进 <head>，换主题、停用扩展、按下逃生舱都是把它
+  // 拿掉，界面就还原了。用户自己的 CSS 排在它后面。
+  // 画不出来的那一套（themeDecorFailed）当作没有。
+  const offeredDecor = customStyleSuppressed
+    ? undefined
+    : extensionThemeTokens?.decor
+  const [brokenDecor, setBrokenDecor] = useState<ThemeDecor>()
+  const themeDecorFailed = useCallback(
+    (error: unknown) => {
+      console.error("[Theme] decor taken off, it failed:", error)
+      setBrokenDecor(offeredDecor)
+    },
+    [offeredDecor]
+  )
+  const themeDecor = offeredDecor === brokenDecor ? undefined : offeredDecor
+  const themeDecorCss = useMemo(
+    () => (themeDecor ? compileThemeDecor(themeDecor, isDarkMode) : ""),
+    [themeDecor, isDarkMode]
+  )
+  useLayoutEffect(() => {
+    applyThemeDecor(themeDecorCss)
+  }, [themeDecorCss])
+  const themeIsland = (isDarkMode ? themeDecor?.dark : themeDecor?.light)?.parts
+    ?.island
+  const themeIslandSeam = Boolean(themeIsland?.edge || themeIsland?.cap)
+  const themeHasScene = Boolean(
+    themeDecor?.light?.scene || themeDecor?.dark?.scene
+  )
+  const themeScene = useMemo(() => {
+    const scene = isDarkMode
+      ? themeDecor?.dark?.scene
+      : themeDecor?.light?.scene
+    return scene && themeSceneEnabled && !workspaceBgEnabled
+      ? { scene, art: themeDecor?.art }
+      : null
+  }, [themeDecor, isDarkMode, themeSceneEnabled, workspaceBgEnabled])
+  const themeWelcome = useMemo(() => {
+    const welcome = (isDarkMode ? themeDecor?.dark : themeDecor?.light)?.welcome
+    return welcome && themeSceneShown ? { welcome, art: themeDecor?.art } : null
+  }, [themeDecor, isDarkMode, themeSceneShown])
 
   useEffect(() => {
     applyCustomCss(
@@ -1095,15 +1264,9 @@ export function AppearanceProvider({
           // next local step continues from there and the no-op guard is honest.
           zoomLevelRef.current = zoom
           setZoomLevelState(zoom)
-          document.documentElement.style.fontSize = `${(16 * zoom) / 100}px`
+          applyZoomToRoot(zoom)
           syncTrafficLightPosition(zoom)
         }
-      }
-      // "0" 是合法值，故不做 newValue 真值判断，交给 readBool 处理 null→默认。
-      if (e.key === STORAGE_KEY_WELCOME_QUICK_ACTIONS) {
-        setShowWelcomeQuickActionsState(
-          readBool(STORAGE_KEY_WELCOME_QUICK_ACTIONS, true)
-        )
       }
       if (e.key === STORAGE_KEY_CHAT_CONTENT_WIDTH) {
         const next = readChatContentWidth()
@@ -1113,6 +1276,16 @@ export function AppearanceProvider({
       }
       if (e.key === STORAGE_KEY_CHAT_ANIMATIONS) {
         setChatAnimationsState(readBool(STORAGE_KEY_CHAT_ANIMATIONS, true))
+      }
+      if (e.key === STORAGE_KEY_THEME_MOTION) {
+        setThemeMotionState(readBool(STORAGE_KEY_THEME_MOTION, true))
+      }
+      if (e.key === STORAGE_KEY_THEME_SCENE) {
+        setThemeSceneEnabledState(readBool(STORAGE_KEY_THEME_SCENE, true))
+      }
+      // removeItem（newValue 为 null）同样走 readIslandGap，回落到适中。
+      if (e.key === STORAGE_KEY_ISLAND_GAP) {
+        setIslandGapState(readIslandGap())
       }
       if (e.key && FONT_KEYS.has(e.key)) {
         rehydrateFonts()
@@ -1216,14 +1389,14 @@ export function AppearanceProvider({
         setThemeColor,
         zoomLevel,
         setZoomLevel,
-        showWelcomeQuickActions,
-        setShowWelcomeQuickActions,
         chatAnimations,
         setChatAnimations,
         chatContentWidth,
         setChatContentWidth,
         previewChatContentWidth: applyChatContentWidth,
         getChatContentWidth,
+        islandGap,
+        setIslandGap,
         uiFont,
         setUiFont,
         editorFont,
@@ -1270,6 +1443,18 @@ export function AppearanceProvider({
         safeStyleRequested,
         extensionTheme,
         setExtensionTheme,
+        themeMotion,
+        setThemeMotion,
+        themeSceneEnabled,
+        setThemeSceneEnabled,
+        themeHasScene,
+        themeScene,
+        themeWelcome,
+        themeDecor,
+        themeDecorFailed,
+        themeIslandSeam,
+        setThemeSceneShown,
+        workspaceTranslucent,
       }}
     >
       <ChatAnimationsContext.Provider value={chatAnimations}>

@@ -19,6 +19,7 @@ import {
   Zap,
 } from "lucide-react"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { SourceSelect } from "@/components/agents/source-picker"
 import { AgentSelector } from "@/components/chat/agent-selector"
 import {
   AgentConfigSection,
@@ -27,6 +28,7 @@ import {
   useBooleanOptionLabels,
 } from "@/components/automations/agent-config-section"
 import { useAgentOptions } from "@/components/automations/use-agent-options"
+import { agentPickKind, agentPickOf, agentPickSource } from "@/lib/agent-pick"
 import { getAgentLabel } from "@/lib/custom-agents"
 import {
   listFolderCommands,
@@ -44,6 +46,7 @@ import {
   SettingNote,
   SettingRow,
 } from "@/components/shared/setting-card"
+import { Button } from "@/components/ui/button"
 import {
   Dialog,
   DialogContent,
@@ -160,26 +163,66 @@ export function TaskSettingsDialog({
   )
 }
 
+/**
+ * The same settings as a page of their own (plan seam S5): the phone UI's
+ * pushed screen, whose header carries the title. The scope starts on
+ * `folderId` (`null`: the global defaults); saving or cancelling calls
+ * `onClose`.
+ */
+export function TaskSettingsPage({
+  folderId,
+  onClose,
+}: {
+  folderId: number | null
+  onClose: () => void
+}) {
+  return (
+    <TaskSettingsScoped
+      initialFolderId={folderId}
+      onClose={onClose}
+      variant="page"
+    />
+  )
+}
+
+type TaskSettingsVariant = "dialog" | "page"
+
 function TaskSettingsScoped({
   initialFolderId,
+  onClose,
+  variant = "dialog",
 }: {
   initialFolderId: number | null
+  onClose?: () => void
+  variant?: TaskSettingsVariant
 }) {
   // Mounted fresh per dialog open, so the scope re-seeds from the board's
   // selection every time; switching remounts the body wholesale (clean load).
   const [scope, setScope] = useState<number>(initialFolderId ?? GLOBAL_SCOPE)
   return (
-    <TaskSettingsBody key={scope} folderId={scope} onScopeChange={setScope} />
+    <TaskSettingsBody
+      key={scope}
+      folderId={scope}
+      onScopeChange={setScope}
+      onClose={onClose}
+      variant={variant}
+    />
   )
 }
 
 function TaskSettingsBody({
   folderId,
   onScopeChange,
+  onClose,
+  variant,
 }: {
   /** `GLOBAL_SCOPE` (0) edits the global-defaults row. */
   folderId: number
   onScopeChange: (folderId: number) => void
+  onClose?: () => void
+  /** In a dialog (autosaves on change, no Save/Cancel footer), or a mobile
+   *  page (keeps explicit Cancel/Save bar at the bottom). */
+  variant: TaskSettingsVariant
 }) {
   const t = useTranslations("Tasks")
   const folders = useAppWorkspaceStore((s) => s.folders)
@@ -198,9 +241,12 @@ function TaskSettingsBody({
   // its own settings row. Seeded from what actually exists in the DB, so the
   // dialog shows the true source instead of guessing.
   const [source, setSource] = useState<"global" | "custom">("custom")
-  // Empty until the load below answers; then the saved agent, the folder's
+  // Empty until the load below answers; then the saved pick, the folder's
   // default, or the backend's own fallback. Never a name spelled here.
-  const [agentType, setAgentType] = useState<AgentType>("")
+  // The agent and the source fixed for it as one pick (see `lib/agent-pick`).
+  const [agentPick, setAgentPick] = useState<AgentType>("")
+  const agentType = agentPickKind(agentPick)
+  const folderDefaultAgent = folder?.default_agent_type ?? null
   const [modeId, setModeId] = useState<string | null>(null)
   const [configValues, setConfigValues] = useState<Record<string, string>>({})
   const [autoProcess, setAutoProcess] = useState(false)
@@ -222,12 +268,16 @@ function TaskSettingsBody({
   // and a text box writes when it loses focus (not per keystroke, so a
   // half-typed command is never stored). `saveTick` defers the write to the
   // render after the state update, so it always sees the new values.
+  const [saving, setSaving] = useState(false)
   const [saveTick, setSaveTick] = useState(0)
   const [reloadKey, setReloadKey] = useState(0)
   const inFlightRef = useRef(false)
   const pendingRef = useRef(false)
   const lastSigRef = useRef<string | null>(null)
-  const commit = () => setSaveTick((n) => n + 1)
+  const page = variant === "page"
+  const commit = () => {
+    if (!page) setSaveTick((n) => n + 1)
+  }
   const activeStage =
     PROMPT_STAGES.find((s) => s.key === stage) ?? PROMPT_STAGES[0]
 
@@ -255,8 +305,8 @@ function TaskSettingsBody({
         const s = isGlobal ? global : (own ?? global)
         setLoaded(s)
         setSource(isGlobal || own != null ? "custom" : "global")
-        setAgentType(
-          s.default_agent_type ?? folder?.default_agent_type ?? fallback ?? ""
+        setAgentPick(
+          s.default_agent_type ?? folderDefaultAgent ?? fallback ?? ""
         )
         setModeId(s.mode_id ?? null)
         setConfigValues(s.config_values ?? {})
@@ -286,7 +336,7 @@ function TaskSettingsBody({
     return () => {
       cancelled = true
     }
-  }, [folderId, folder?.default_agent_type, isGlobal, reloadKey])
+  }, [folderId, folderDefaultAgent, isGlobal, reloadKey])
 
   // The form (and thus the config surface) is live for the global scope and
   // for a folder editing its own settings; while a folder follows the global
@@ -296,8 +346,10 @@ function TaskSettingsBody({
   const agentOptions = useAgentOptions(
     agentType,
     folder?.path ?? null,
-    loaded != null && editing,
-    configValues
+    loaded != null && editing && agentType !== "",
+    configValues,
+    [],
+    agentPickSource(agentPick)
   )
   const booleanLabels = useBooleanOptionLabels()
 
@@ -305,7 +357,7 @@ function TaskSettingsBody({
   // changed nothing must not write.
   const signature = JSON.stringify([
     source,
-    agentType,
+    agentPick,
     modeId,
     configValues,
     autoProcess,
@@ -329,13 +381,15 @@ function TaskSettingsBody({
       pendingRef.current = true
       return
     }
-    if (signature === lastSigRef.current) return
+    if (!page && signature === lastSigRef.current) return
     inFlightRef.current = true
+    if (page) setSaving(true)
     try {
       // "Use global defaults" saves by dropping the folder's own row.
       if (!isGlobal && source === "global") {
         await workTaskSettingsDelete(folderId)
         lastSigRef.current = signature
+        if (page) onClose?.()
         return
       }
       const snapshot = await agentOptions.ensure()
@@ -349,7 +403,7 @@ function TaskSettingsBody({
       // as "off" rather than as an accidental compact-every-round.
       const compactPercent = Number.parseInt(autoCompactPercent, 10)
       const settings: WorkTaskFolderSettings = {
-        default_agent_type: agentType,
+        default_agent_type: agentPick,
         mode_id,
         config_values,
         label_snapshot: {
@@ -387,12 +441,14 @@ function TaskSettingsBody({
       }
       await workTaskSettingsSet(folderId, settings)
       lastSigRef.current = signature
+      if (page) onClose?.()
     } catch (e) {
       toast.error(toErrorMessage(e))
       // Show what is actually stored instead of a value that did not save.
-      setReloadKey((k) => k + 1)
+      if (!page) setReloadKey((k) => k + 1)
     } finally {
       inFlightRef.current = false
+      if (page) setSaving(false)
       if (pendingRef.current) {
         pendingRef.current = false
         commit()
@@ -410,32 +466,46 @@ function TaskSettingsBody({
     if (loaded != null) lastSigRef.current = signatureRef.current
   }, [loaded])
   useEffect(() => {
-    if (saveTick > 0) void saveRef.current()
-  }, [saveTick])
+    if (!page && saveTick > 0) void saveRef.current()
+  }, [page, saveTick])
   // Closing with a text box still focused may skip its blur; write then.
   useEffect(
     () => () => {
-      void saveRef.current()
+      if (!page) void saveRef.current()
     },
-    []
+    [page]
+  )
+
+  // Keyed off the scope, not off whether the folder resolves: a folder that
+  // left the workspace while the dialog was open still owns the row `save`
+  // writes to, so calling that "global defaults" would name the wrong scope.
+  // It falls back to the id, like the picker.
+  const description = isGlobal
+    ? t("settingsScopeGlobalHint")
+    : t("settingsDescription", {
+        folder: folder?.name ?? `#${folderId}`,
+      })
+  const buttons = (
+    <>
+      <Button type="button" variant="ghost" onClick={onClose} disabled={saving}>
+        {t("cancel")}
+      </Button>
+      <Button type="button" onClick={save} disabled={saving || loaded == null}>
+        {t("save")}
+      </Button>
+    </>
   )
 
   return (
     <>
-      <DialogHeader>
-        <DialogTitle>{t("settingsTitle")}</DialogTitle>
-        <DialogDescription>
-          {/* Keyed off the scope, not off whether the folder resolves: a folder
-              that left the workspace while the dialog was open still owns the
-              row `save` writes to, so calling that "global defaults" would name
-              the wrong scope. It falls back to the id, like the picker. */}
-          {isGlobal
-            ? t("settingsScopeGlobalHint")
-            : t("settingsDescription", {
-                folder: folder?.name ?? `#${folderId}`,
-              })}
-        </DialogDescription>
-      </DialogHeader>
+      {page ? (
+        <p className="text-sm text-muted-foreground">{description}</p>
+      ) : (
+        <DialogHeader>
+          <DialogTitle>{t("settingsTitle")}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+      )}
 
       <div className="flex flex-col gap-3">
         {/* Which settings row is on screen — chrome, not a setting. Left
@@ -526,19 +596,31 @@ function TaskSettingsBody({
                       <AgentSelector
                         defaultAgentType={agentType}
                         onSelect={(a) => {
-                          setAgentType(a)
+                          // Another agent is picked for by its own rules.
+                          if (a !== agentType) setAgentPick(a)
                           setModeId(null)
                           setConfigValues({})
                           commit()
                         }}
                         onFallback={(a) => {
-                          setAgentType(a)
+                          setAgentPick(a)
                           setModeId(null)
                           setConfigValues({})
                           commit()
                         }}
                       />
                     </div>
+                    {agentType !== "" ? (
+                      <SourceSelect
+                        kind={agentType}
+                        value={agentPickSource(agentPick)}
+                        onChange={(next) => {
+                          setAgentPick(agentPickOf(agentType, next))
+                          commit()
+                        }}
+                        className="w-auto max-w-56 self-start"
+                      />
+                    ) : null}
                     <AgentConfigSection
                       agentType={agentOptions.snapshotAgentType}
                       snapshot={agentOptions.snapshot}
@@ -882,6 +964,12 @@ function TaskSettingsBody({
           </Tabs>
         ) : null}
       </div>
+      {page ? (
+        // Kept in view at the bottom of the page's scroll.
+        <div className="sticky bottom-0 -mx-4 flex justify-end gap-2 border-t border-border/60 bg-background px-4 py-3">
+          {buttons}
+        </div>
+      ) : null}
     </>
   )
 }

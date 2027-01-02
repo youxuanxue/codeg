@@ -116,6 +116,11 @@ fn desktop_app_state(app: &tauri::AppHandle) -> AppState {
     use tauri::Manager;
 
     AppState {
+        // The desktop's own, so a phone and a window share one engine.
+        voice: app
+            .state::<Arc<crate::voice::VoiceService>>()
+            .inner()
+            .clone(),
         // The service and access the desktop built at startup, so a CLI
         // reaching this web service and one on the loopback see the same runs.
         cli_runs: app
@@ -170,11 +175,11 @@ fn desktop_app_state(app: &tauri::AppHandle) -> AppState {
             .state::<crate::pet_state_mapper::PetStateHandle>()
             .inner()
             .clone(),
-        // Reuse the live broker / token registry / socket path from the
+        // Reuse the live engine / token registry / socket path from the
         // Tauri-managed state so HTTP-side delegation commands target the
         // same listener the desktop process is already running.
-        delegation_broker: app
-            .state::<Arc<crate::acp::delegation::broker::DelegationBroker>>()
+        collab: app
+            .state::<crate::acp::collab::Collab>()
             .inner()
             .clone(),
         delegation_tokens: app
@@ -241,6 +246,25 @@ fn desktop_app_state(app: &tauri::AppHandle) -> AppState {
         // service can start), so both transports drive the same one.
         extensions: app
             .state::<Arc<crate::extensions::ExtensionHost>>()
+            .inner()
+            .clone(),
+        // The one the desktop's own commands use.
+        direct_pairing: crate::web::direct_pairing::DirectPairing::global().clone(),
+        relay_runtime: std::sync::OnceLock::new(),
+        // The desktop's own sign-in service (built in `setup`), so a flow
+        // started in the webview and one from a phone are the same flows.
+        sign_in: app
+            .state::<Arc<crate::agent_auth::SignInService>>()
+            .inner()
+            .clone(),
+        // The desktop's own readiness service and manifest (started in
+        // `setup`), so both transports read the same snapshots.
+        readiness: app
+            .state::<Arc<crate::readiness::ReadinessService>>()
+            .inner()
+            .clone(),
+        compat_manifest: app
+            .state::<Arc<crate::agents::manifest::ManifestStore>>()
             .inner()
             .clone(),
     }

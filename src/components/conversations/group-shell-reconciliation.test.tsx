@@ -7,14 +7,13 @@ import { act, render } from "@testing-library/react"
 import {
   claimRuntimeSession,
   getRuntimeSession,
-  getTimelineTurns,
   releaseRuntimeSession,
   resetConversationRuntimeStore,
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
 import {
   isReparentUnmount,
-  reparentedViewRuntimeConversationId,
+  remountedViewRuntimeConversationId,
   trackConversationView,
   type TabItemInternal,
 } from "@/stores/tab-store"
@@ -23,8 +22,6 @@ import { singleGroupLayout, splitGroup } from "@/lib/tab-group-layout"
 vi.mock("@/lib/api", () => ({
   getFolderConversation: vi.fn(),
 }))
-
-const { getFolderConversation } = await import("@/lib/api")
 
 const source = readFileSync(
   resolve(
@@ -164,7 +161,7 @@ describe("split group shell source shape", () => {
     const stripIdx = shellBody.indexOf("{isSplit && (")
     const headerIdx = shellBody.indexOf("{isSplit && selTab && (")
     const contentIdx = shellBody.indexOf(
-      '<div className="relative min-h-0 flex-1 overflow-hidden">'
+      '"relative min-h-0 flex-1 overflow-hidden",'
     )
     expect(stripIdx).toBeGreaterThan(-1)
     expect(headerIdx).toBeGreaterThan(stripIdx)
@@ -186,10 +183,7 @@ describe("split group shell source shape", () => {
  * remounted by design. The connection is deliberately carried across that
  * unmount (`isTransientUnmount`), and the runtime session — which holds the
  * transcript — has to be carried with it. Dropping the session there left the
- * message list empty for as long as the tab stayed open: the remounted view
- * re-registers its live-message sink on the connection it just kept, that
- * recreates the session with live data and no detail, and `fetchDetail` skips
- * a session that already has live data. Nothing refetches after that.
+ * message list empty until the remounted view loaded the transcript again.
  */
 describe("a reparented conversation view keeps its runtime session", () => {
   it("consults the reparent classifier before anything that ends the session's work", () => {
@@ -204,44 +198,15 @@ describe("a reparented conversation view keeps its runtime session", () => {
     expect(cleanupEnd).toBeGreaterThan(cleanupStart)
     const cleanup = source.slice(cleanupStart, cleanupEnd)
     const guardIdx = cleanup.indexOf("isReparentUnmount(useTabStore.getState()")
-    const cancelSyncIdx = cleanup.indexOf("syncCancelRef.current?.()")
     const deferIdx = cleanup.indexOf("setPendingCleanup(")
     const removeIdx = cleanup.indexOf("releaseRuntimeSession(")
     expect(guardIdx).toBeGreaterThan(-1)
     // Both ways of ending a session sit behind the classifier.
     expect(deferIdx).toBeGreaterThan(guardIdx)
     expect(removeIdx).toBeGreaterThan(guardIdx)
-    // So does cancelling its post-turn metadata sync: the sync patches the
-    // session the reparent keeps, and a reply whose sync was cancelled never
-    // gets its usage, model or fork-point name while the tab stays open.
-    expect(cancelSyncIdx).toBeGreaterThan(guardIdx)
     // Same inputs the connection's own guard uses, so the two agree on what a
     // reparent is.
     expect(cleanup.slice(guardIdx, deferIdx)).toContain("tabId, groupId")
-  })
-
-  it("cannot reload the transcript once a live sink has recreated the session", async () => {
-    resetConversationRuntimeStore()
-    const { actions } = useConversationRuntimeStore.getState()
-
-    // What the remounted view does first: re-register its live-message sink on
-    // the connection it kept. The session comes back empty, but live.
-    act(() => {
-      actions.setLiveMessage(
-        7,
-        { id: "lm-1", role: "assistant", content: [], startedAt: 0 },
-        true
-      )
-    })
-    expect(getTimelineTurns(7)).toHaveLength(0)
-
-    act(() => {
-      actions.fetchDetail(7)
-    })
-    await act(async () => {})
-
-    expect(getFolderConversation).not.toHaveBeenCalled()
-    expect(getTimelineTurns(7)).toHaveLength(0)
   })
 })
 
@@ -256,16 +221,20 @@ describe("a reparented conversation view keeps its runtime session", () => {
  * session-details / Diff readers that follow `runtimeConversationId ??
  * conversationId` still reading it, though nothing updates it anymore.
  *
- * The inheritance has to fire for a reparent and ONLY for one. The
- * desktop/mobile layout swap also remounts every view in one commit, but moves
- * none of them, so the predecessor's cleanup releases its session: a successor
- * that inherited that key would sit on nothing, and a virtual key never fetches.
- * And because an unmount cannot tell that a view is coming straight back —
+ * The desktop/mobile layout swap remounts every view in one commit too, but
+ * moves none of them, so the predecessor's cleanup releases its session rather
+ * than keeping it. An unmount cannot tell that a view is coming straight back —
  * that swap, or StrictMode replaying a fresh mount's effects in development —
- * a released session survives the task, and a view mounting on it claims it.
+ * so a released session survives the task, and a view mounting on it claims
+ * it. The successor has to inherit the key there as well: keyed by the row, it
+ * left a draft-started tab's whole transcript in the released session (a
+ * virtual key never fetches, so it lived nowhere else), with the tab's
+ * `runtimeConversationId` still naming that dead session, and a live
+ * connection's replayed reply could fill the row's session first so its
+ * history never loaded (codeg#1524).
  */
-describe("a reparented view inherits its predecessor's runtime key", () => {
-  const TAB = "conv-1-codex-7"
+describe("a remounted view inherits its predecessor's runtime key", () => {
+  const TAB = "conv-7"
   /** What the tab mounted on while it was still a draft. */
   const DRAFT_KEY = -7
   /** What a fresh mount keys on once the tab is bound to its row. */
@@ -311,7 +280,7 @@ describe("a reparented view inherits its predecessor's runtime key", () => {
    *  let the unmount ask the reparent classifier whether to release it. */
   function View({ groupId, freshKey, state, onKey, onCleanup }: ViewProps) {
     const [key] = useState(
-      () => reparentedViewRuntimeConversationId(state(), TAB) ?? freshKey
+      () => remountedViewRuntimeConversationId(TAB) ?? freshKey
     )
     useEffect(() => trackConversationView(TAB, groupId, key), [groupId, key])
     useEffect(() => {
@@ -403,22 +372,45 @@ describe("a reparented view inherits its predecessor's runtime key", () => {
     unmount()
     await endTask()
     expect(getRuntimeSession(DRAFT_KEY)).toBeNull()
-    expect(reparentedViewRuntimeConversationId(tabIn("a"), TAB)).toBeNull()
+    expect(remountedViewRuntimeConversationId(TAB)).toBeNull()
   })
 
-  it("starts fresh when a layout swap remounts the view without moving it", async () => {
+  it("carries a draft-started tab's key and session across a layout swap", async () => {
     seedSession(DRAFT_KEY)
     const h = harness()
     const { rerender, unmount } = render(h.ui(false, "a", DRAFT_KEY))
 
+    // Bound to its row, then the window crosses the mobile breakpoint: every
+    // view remounts under the other layout shell, none of them moved.
     rerender(h.ui(true, "a", ROW))
     await endTask()
 
     expect(h.cleanups).toEqual(["release"])
-    expect(h.keys).toEqual([DRAFT_KEY, ROW])
-    // Nothing mounted on the draft key again, so its session went.
-    expect(getRuntimeSession(DRAFT_KEY)).toBeNull()
+    expect(h.keys).toEqual([DRAFT_KEY, DRAFT_KEY])
+    // The arriving view claimed the released session back: the transcript the
+    // draft streamed is still there, and nothing opened a second one.
+    expect(getRuntimeSession(DRAFT_KEY)?.dbConversationId).toBe(ROW)
+    expect(getRuntimeSession(ROW)).toBeNull()
+
     unmount()
+    await endTask()
+    expect(getRuntimeSession(DRAFT_KEY)).toBeNull()
+  })
+
+  it("starts fresh when the surface comes back after it was gone", async () => {
+    seedSession(DRAFT_KEY)
+    const h = harness()
+    const first = render(h.ui(false, "a", DRAFT_KEY))
+    // The whole conversation surface unmounts with the tab left open (the
+    // mobile file pane, a route overlay): no view of the tab is left, so the
+    // session goes with it.
+    first.unmount()
+    await endTask()
+    expect(getRuntimeSession(DRAFT_KEY)).toBeNull()
+
+    const second = render(h.ui(false, "a", ROW))
+    expect(h.keys).toEqual([DRAFT_KEY, ROW])
+    second.unmount()
   })
 
   it("keeps the session a layout swap remounts a view straight back onto", async () => {
@@ -460,10 +452,10 @@ describe("a reparented view inherits its predecessor's runtime key", () => {
     releasePredecessor()
     // The successor is still registered: moving the tab out of its group again
     // hands ITS key on.
-    expect(reparentedViewRuntimeConversationId(tabIn("a"), TAB)).toBe(-2)
+    expect(remountedViewRuntimeConversationId(TAB)).toBe(-2)
 
     releaseSuccessor()
-    expect(reparentedViewRuntimeConversationId(tabIn("a"), TAB)).toBeNull()
+    expect(remountedViewRuntimeConversationId(TAB)).toBeNull()
   })
 
   it("is how the real view picks, registers and claims its key", () => {
@@ -474,8 +466,10 @@ describe("a reparented view inherits its predecessor's runtime key", () => {
     expect(initStart).toBeGreaterThan(-1)
     expect(initEnd).toBeGreaterThan(initStart)
     const init = source.slice(initStart, initEnd)
+    // A remount keeps priority. A fresh tab may also be joining a live
+    // question whose original surface is still streaming under a draft id.
     expect(init).toMatch(
-      /reparentedViewRuntimeConversationId\(\s*useTabStore\.getState\(\),\s*tabId\s*\)\s*\?\?\s*conversationId\s*\?\?/
+      /remountedViewRuntimeConversationId\(\s*tabId\s*\)\s*\?\?\s*mountedAskRuntimeId\(\s*conversationId\s*\)\s*\?\?\s*conversationId\s*\?\?/
     )
     expect(init).toMatch(
       /trackConversationView\(\s*tabId,\s*groupId,\s*effectiveConversationId\s*\)/
@@ -484,6 +478,39 @@ describe("a reparented view inherits its predecessor's runtime key", () => {
     // back from a release the previous view scheduled.
     expect(source).toMatch(
       /claimRuntimeSession\(effectiveConversationId\)\s*setPendingCleanup\(effectiveConversationId, false\)/
+    )
+  })
+})
+
+/**
+ * A manual reload (tab menu, error banner) has to land in the session the view
+ * renders. For a draft-started tab that is the virtual key, not the row id:
+ * reloading the row filled a second session nothing showed, so the transcript
+ * stayed as it was and the reload never reported back (codeg#1524).
+ */
+describe("a conversation view reloads the session it renders", () => {
+  it("routes every reload through its runtime key", () => {
+    expect(source).not.toMatch(/refetchDetail\(\s*dbConversationId/)
+    const helperStart = source.indexOf(
+      "const reloadRuntimeDetail = useCallback("
+    )
+    expect(helperStart).toBeGreaterThan(-1)
+    const helper = source.slice(
+      helperStart,
+      source.indexOf("useEffect(", helperStart)
+    )
+    expect(helper).toMatch(
+      /setDbConversationId\(effectiveConversationId, dbConversationId\)/
+    )
+    expect(helper).toMatch(/refetchDetail\(effectiveConversationId\b/)
+    // The tab menu's reload signal, the error banner's retry, and a turn
+    // someone else continued first.
+    expect(source.match(/reloadRuntimeDetail\(\)/g)).toHaveLength(3)
+  })
+
+  it("clears a runtime key an earlier view of the tab left on it", () => {
+    expect(source).toMatch(
+      /setTabRuntimeConversationId\(\s*tabId,\s*effectiveConversationId !== conversationId\s*\?\s*effectiveConversationId\s*:\s*undefined\s*\)/
     )
   })
 })

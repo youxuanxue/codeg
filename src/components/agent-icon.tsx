@@ -1,4 +1,5 @@
 import { memo, useId, useState, useSyncExternalStore } from "react"
+import { Github } from "lucide-react"
 
 import type { AgentType } from "@/lib/types"
 import {
@@ -631,6 +632,7 @@ const MONO_ICONS: Partial<Record<AgentType, AnyIcon>> = {
   cursor: CursorMonoIcon,
   qoder: QoderMonoIcon,
   antigravity: AntigravityMonoIcon,
+  copilot: Github,
 }
 
 // Per-agent color override for mono marks, layered on top of the default
@@ -766,7 +768,7 @@ function CustomAgentIcon({ agentType, className }: AgentIconProps) {
         // `<img>` never executes script in an SVG, so an untrusted mark is
         // safe here in a way an inline `<svg>` would not be.
         className={cn(
-          "inline-block shrink-0 rounded-[0.2em] object-contain",
+          "inline-block shrink-0 rounded-[calc(var(--radius)*0.3)] object-contain",
           className
         )}
       />

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use codeg_relay_proto::{
-    b64u_decode_array, b64u_encode, close, code, Credential, HostIdentity, HostToRelay,
+    b64u_decode_array, b64u_encode, close, code, host_cap, Credential, HostIdentity, HostToRelay,
     Limits, RelayToHost, MAX_CONTROL_FRAME, MAX_NOISE_MESSAGE, PROTOCOL_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -33,10 +33,25 @@ pub(super) const REPLACED_RETRY_MESSAGE: &str = "another connection with this co
 /// What this Host understands beyond the protocol's first version, sent in
 /// `hello.caps` so a relay can gate newer frames on them: the `drain`
 /// frame, `auth.refresh` / `auth.ok`, `devices.sync` / `devices.rejected`,
-/// and the continuation key of `auth.cont`.
-pub(super) const HOST_CAPS: [&str; 4] = codeg_relay_proto::host_cap::ALL;
+/// and the continuation key of `auth.cont`. SpaceRing logins add
+/// [`host_cap::ACCOUNT`] ([`hello_caps`]).
+pub(super) const HOST_CAPS: [&str; 4] = host_cap::ALL;
 /// How long a polite close may take before the socket is just dropped.
 pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `hello.caps` for a login with `cred`: [`HOST_CAPS`], and on a SpaceRing
+/// login also `account` — this Host takes account pairings (protocol §8.5),
+/// which only SpaceRing's relays route, and only to a Host that said so. A
+/// self-hosted relay never hears it.
+pub(super) fn hello_caps(cred: &Credential) -> Vec<String> {
+    let account = matches!(cred, Credential::Srn { .. }).then_some(host_cap::ACCOUNT);
+    HOST_CAPS
+        .iter()
+        .copied()
+        .chain(account)
+        .map(str::to_string)
+        .collect()
+}
 
 /// What `ready` granted.
 #[derive(Debug, Clone)]
@@ -363,11 +378,16 @@ pub(super) fn data_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_NOISE_MESSAGE))
 }
 
-/// Opens a WebSocket to `url` (`ws(s)://…`), through the person's proxy
-/// when the settings name one for it (`proxy`). Redirects are never
-/// followed: any answer but `101` is a failure.
-pub(super) async fn dial(url: &str, config: WebSocketConfig) -> Result<DataSocket, Fail> {
-    dial_with(url, config, &proxy::system_matcher()).await
+/// Opens a WebSocket to `url` (`ws(s)://…`): with `use_proxy`, through the
+/// person's proxy when the settings name one for it (`proxy`), else
+/// directly. Redirects are never followed: any answer but `101` is a
+/// failure.
+pub(super) async fn dial(
+    url: &str,
+    config: WebSocketConfig,
+    use_proxy: bool,
+) -> Result<DataSocket, Fail> {
+    dial_with(url, config, &proxy::matcher_for(use_proxy)).await
 }
 
 /// [`dial`] under the proxy settings `proxies`.
@@ -411,15 +431,17 @@ pub(super) async fn dial_with(
 
 /// Dials `ws_url` (`<origin as ws(s)>/v1/host`) and logs in as `identity`,
 /// proving possession for `origin` (normalized). `cont` is the link's
-/// continuation key (none for a throw-away login).
+/// continuation key (none for a throw-away login); `use_proxy` as for
+/// [`dial`].
 pub(super) async fn login(
     ws_url: &str,
     origin: &str,
+    use_proxy: bool,
     identity: &HostIdentity,
     cred: Credential,
     cont: Option<String>,
 ) -> Result<(DataSocket, LoginOk), Fail> {
-    let mut socket = dial(ws_url, control_config()).await?;
+    let mut socket = dial(ws_url, control_config(), use_proxy).await?;
     match tokio::time::timeout(
         LOGIN_TIMEOUT,
         handshake(&mut socket, origin, identity, cred, cont),
@@ -449,7 +471,7 @@ async fn handshake(
         &HostToRelay::Hello {
             v: PROTOCOL_VERSION,
             host_pk: b64u_encode(identity.ed25519_pk()),
-            caps: HOST_CAPS.iter().map(|cap| cap.to_string()).collect(),
+            caps: hello_caps(&cred),
         },
     )
     .await?;

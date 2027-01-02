@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
+import { forgetPrompts } from "@/stores/unsent-prompts-store"
 import {
   applySidebarLayout as apiApplySidebarLayout,
   createFolderGroup as apiCreateFolderGroup,
@@ -32,6 +33,7 @@ import type {
   GitHeadInfo,
   SidebarLayoutEntry,
 } from "@/lib/types"
+import { withLaterReadState } from "@/lib/conversation-read"
 import type { FolderThemeColor } from "@/lib/theme-presets"
 
 /**
@@ -59,6 +61,9 @@ export interface AppWorkspaceStoreState {
 
   conversations: DbConversationSummary[]
   conversationsLoading: boolean
+  /** The first fetch of `conversations` has finished (either way): before
+   * it, an empty list means "not known yet", not "none". */
+  conversationsHydrated: boolean
   conversationsError: string | null
 
   /**
@@ -86,6 +91,16 @@ export interface AppWorkspaceStoreState {
    */
   activeFolderId: number | null
 
+  /**
+   * Shows what this device kept from the last time (`mobile-snapshot`) until
+   * the server's own arrives. Nothing is marked hydrated or loaded for it:
+   * whatever prunes by these lists goes on waiting for the real ones.
+   */
+  restoreLists: (kept: {
+    conversations: DbConversationSummary[]
+    folders: FolderDetail[]
+    allFolders: FolderDetail[]
+  }) => void
   fetchFolders: () => Promise<void>
   refreshConversations: () => Promise<void>
   /**
@@ -100,6 +115,9 @@ export interface AppWorkspaceStoreState {
       Pick<DbConversationSummary, "status" | "title" | "pinned_at" | "tag_ids">
     >
   ) => void
+  /** The read watermark moved (a `read` change): patch `read_through_at`
+   *  forward only, without touching `updated_at` — reading is not activity. */
+  applyConversationRead: (id: number, readThroughAt: number) => void
   applyConversationUpsert: (summary: DbConversationSummary) => void
   applyConversationRemove: (id: number) => void
   getBranch: (folderId: number) => string | null | undefined
@@ -248,6 +266,42 @@ function rememberRemovedFolder(folderId: number): void {
   }
 }
 
+// Folder upserts, stamped on the same sequence for the opposite reason: a
+// snapshot already in flight when a folder was opened does not list it, and
+// replacing both lists with that snapshot would take the folder off screen until
+// the next refetch. Only a folder MISSING from the snapshot is put back; one it
+// does list keeps the snapshot's row.
+const upsertedFolderSeq = new Map<number, number>()
+
+function rememberUpsertedFolder(folderId: number): void {
+  folderMutationSeq += 1
+  // Re-inserted, so the eviction below drops the least recently upserted.
+  upsertedFolderSeq.delete(folderId)
+  upsertedFolderSeq.set(folderId, folderMutationSeq)
+  if (upsertedFolderSeq.size > DELETED_TOMBSTONE_CAP) {
+    const oldest = upsertedFolderSeq.keys().next().value
+    if (oldest !== undefined) upsertedFolderSeq.delete(oldest)
+  }
+}
+
+/**
+ * `snapshot` (requested at `seq`) plus the folders of `current` upserted since
+ * then that it lacks. A folder removed or closed after its upsert has already
+ * left `current`, so it is not brought back.
+ */
+function withFoldersUpsertedSince(
+  snapshot: FolderDetail[],
+  current: FolderDetail[],
+  seq: number
+): FolderDetail[] {
+  const missing = current.filter(
+    (f) =>
+      (upsertedFolderSeq.get(f.id) ?? 0) > seq &&
+      !snapshot.some((s) => s.id === f.id)
+  )
+  return missing.length === 0 ? snapshot : [...snapshot, ...missing]
+}
+
 // Group deletions, stamped the same way and for the same reason: `fetchFolders`
 // replaces `folderGroups` wholesale, so a snapshot already in flight when a
 // delete landed would put the band straight back on screen — and nothing would
@@ -334,12 +388,23 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
 
     conversations: [],
     conversationsLoading: true,
+    conversationsHydrated: false,
     conversationsError: null,
 
     branches: new Map(),
     gitHeads: new Map(),
     stats: null,
     activeFolderId: null,
+
+    restoreLists: ({ conversations, folders, allFolders }) => {
+      const state = get()
+      if (!state.conversationsHydrated && state.conversations.length === 0) {
+        set(withConversations(conversations))
+      }
+      if (!state.foldersHydrated && state.allFolders.length === 0) {
+        set({ folders, allFolders })
+      }
+    },
 
     fetchFolders: async () => {
       set({ foldersLoading: true })
@@ -372,8 +437,16 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
           removedFolderSeq.size === 0
             ? list
             : list.filter((f) => !removedSince(f.id, seqAtRequest))
-        const openList = live(openRaw)
-        const allList = live(allRaw)
+        const openList = withFoldersUpsertedSince(
+          live(openRaw),
+          get().folders,
+          seqAtRequest
+        )
+        const allList = withFoldersUpsertedSince(
+          live(allRaw),
+          get().allFolders,
+          seqAtRequest
+        )
         // Same subtraction for groups deleted after this snapshot was requested.
         const groupList =
           deletedGroupSeq.size === 0
@@ -403,15 +476,38 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       set({ conversationsLoading: true })
       try {
         const list = await listAllConversations()
-        set({ ...withConversations(list), conversationsError: null })
+        // Fetched before it lands: a `read` change (or an upsert) applied in
+        // between may be newer than the list — read state never moves back.
+        const held = new Map(get().conversations.map((c) => [c.id, c]))
+        const merged = list.map((row) => {
+          const prev = held.get(row.id)
+          return prev ? withLaterReadState(prev, row) : row
+        })
+        set({ ...withConversations(merged), conversationsError: null })
       } catch (err) {
         set({ conversationsError: toErrorMessage(err) })
       } finally {
-        set({ conversationsLoading: false })
+        set({ conversationsLoading: false, conversationsHydrated: true })
       }
     },
 
     getFolder: (id) => get().allFolders.find((f) => f.id === id),
+
+    applyConversationRead: (id, readThroughAt) => {
+      const prev = get().conversations
+      const idx = prev.findIndex((c) => c.id === id)
+      if (idx < 0) return
+      const cur = prev[idx]
+      // Forward only: a read change that arrives after a newer one, or after
+      // a full refresh already carried it, changes nothing.
+      if (cur.read_through_at != null && cur.read_through_at >= readThroughAt) {
+        return
+      }
+      const next = prev.slice()
+      next[idx] = { ...cur, read_through_at: readThroughAt }
+      // In place, not a stat input: `stats` stays (see below).
+      set({ conversations: next })
+    },
 
     updateConversationLocal: (id, patch) => {
       const prev = get().conversations
@@ -427,9 +523,15 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       // edit (the backend never touches the row for it). Status/title patches
       // still bump.
       const bumpUpdatedAt = !("pinned_at" in patch) && !("tag_ids" in patch)
+      // How the last turn ended goes with the status it was told with. The row
+      // that says a turn failed comes ahead of its status, which then changes
+      // nothing here.
+      const statusChanges =
+        patch.status !== undefined && patch.status !== next[idx].status
       next[idx] = {
         ...next[idx],
         ...patch,
+        ...(statusChanges ? { turn_failed: false } : {}),
         ...(bumpUpdatedAt ? { updated_at: new Date().toISOString() } : {}),
       }
       // `stats` (computeStats) depends ONLY on the conversation count and each
@@ -470,7 +572,9 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         return
       }
       const next = prev.slice()
-      next[idx] = summary
+      // Fetched when it was emitted, so it may be older than a `read` change
+      // already applied: read state never moves back.
+      next[idx] = withLaterReadState(prev[idx], summary)
       set(withConversations(next))
     },
 
@@ -485,6 +589,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       // restoring a conversation that was closed BEFORE it was deleted — the
       // close-time opt-out only sees tabs that are still open.
       forgetClosedConversation(id)
+      forgetPrompts(id)
       deletedIds.add(id)
       if (deletedIds.size > DELETED_TOMBSTONE_CAP) {
         // FIFO eviction — Set preserves insertion order.
@@ -570,6 +675,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       // The folder exists again (a retried task re-creating its worktree revives
       // the very same row/id) — drop any tombstone so refetches keep it.
       forgetRemovedFolder(detail.id)
+      rememberUpsertedFolder(detail.id)
       const upsert = (prev: FolderDetail[]) => {
         const idx = prev.findIndex((f) => f.id === detail.id)
         if (idx >= 0) {
@@ -631,7 +737,13 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       const detail = await apiOpenFolder(path)
       const { upsertFolder, setBranch, refreshConversations } = get()
       upsertFolder(detail)
-      setBranch(detail.id, detail.git_branch ?? null)
+      // Same null-guard as `refreshFolder` and the `folder://changed` handler:
+      // `folder://changed` can arrive before this response (or the folder may
+      // already be open with a live polled branch), so a null DB `git_branch`
+      // must not clobber the resolved branch.
+      if (detail.git_branch != null) {
+        setBranch(detail.id, detail.git_branch)
+      }
       void refreshConversations()
       return detail
     },
@@ -640,7 +752,9 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       const detail = await apiOpenWorktreeFolder(path, sourceFolderId)
       const { upsertFolder, setBranch, refreshConversations } = get()
       upsertFolder(detail)
-      setBranch(detail.id, detail.git_branch ?? null)
+      if (detail.git_branch != null) {
+        setBranch(detail.id, detail.git_branch)
+      }
       void refreshConversations()
       return detail
     },
@@ -649,7 +763,9 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       const detail = await apiOpenFolderById(folderId)
       const { upsertFolder, setBranch, refreshConversations } = get()
       upsertFolder(detail)
-      setBranch(detail.id, detail.git_branch ?? null)
+      if (detail.git_branch != null) {
+        setBranch(detail.id, detail.git_branch)
+      }
       void refreshConversations()
       return detail
     },
@@ -920,6 +1036,7 @@ export function resetAppWorkspaceStore() {
   // would need per-store fetch epochs. See `RemoteConnectionGate`.
   deletedIds.clear()
   removedFolderSeq.clear()
+  upsertedFolderSeq.clear()
   deletedGroupSeq.clear()
   gitHeadInFlight.clear()
   folderMutationSeq = 0

@@ -2,16 +2,18 @@
 //! SpaceRing account and getting the relay tokens its relay logins carry
 //! (protocol §8.2, §8.3).
 //!
-//! A token only ever goes to a relay whose host ends with SpaceRing's relay
-//! suffix (`codeg_relay_proto::SRN_RELAY_HOST_SUFFIX`, `.relay.codeg.app`;
-//! [`srn_relay_allowed`]; a debug build may change the suffix with
-//! `CODEG_SRN_RELAY_SUFFIX`) and that the relay region config lists
-//! (`srn_regions`): the link checks the first, the runtime only dials nodes
-//! of the second.
+//! A token only ever goes to a relay reached over HTTPS, whatever its
+//! domain ([`srn_relay_allowed`]; a debug build may also allow loopback
+//! relays with `CODEG_SRN_RELAY_LOOPBACK`), and that the relay region config
+//! lists (`srn_regions`): the link checks the first, the runtime only dials
+//! nodes of the second.
 //!
 //! The two SpaceRing requests go through the selected region's entry first
-//! ([`SrnTokenSource::set_region_api`]) and to the main site when that entry
-//! does not answer or answers 5xx (`srn::client`).
+//! ([`SrnTokenSource::set_region`]) and to the main site when that entry
+//! does not answer or answers 5xx (`srn::client`). A token request also
+//! tells SpaceRing this Host's Noise key with its binding to the identity,
+//! and the selected region: what the account's mobile apps need to pair
+//! with this Host from SpaceRing's list (protocol §8.5).
 //!
 //! Every token tells SpaceRing's time (its `iat`): this computer's clock
 //! is read against it ([`server_now`]), so a clock that is off neither
@@ -32,7 +34,10 @@ use super::link::{error_code, is_loopback_origin, LinkError};
 use super::srn_regions::{RefreshTrigger, SrnRegions};
 use crate::harness::origin::Origin;
 use crate::srn::account::AccountService;
-use crate::srn::{RelayApiError, RelayRegisterRequest, RelayRegisterResponse, RelayTokenResponse};
+use crate::srn::{
+    RelayApiError, RelayRegisterRequest, RelayRegisterResponse, RelayTokenRequest,
+    RelayTokenResponse,
+};
 
 /// How long before a token expires its login is refreshed (`auth.refresh`),
 /// at the most: a random `0..=AUTH_REFRESH_JITTER_SECS` is added per token,
@@ -40,8 +45,9 @@ use crate::srn::{RelayApiError, RelayRegisterRequest, RelayRegisterResponse, Rel
 /// ([`SrnToken::refresh_at`]).
 pub const TOKEN_REFRESH_LEAD_SECS: i64 = codeg_relay_proto::AUTH_REFRESH_LEAD_SECS;
 
-/// Overrides the relay host suffix in debug builds (local relays).
-pub const RELAY_SUFFIX_ENV: &str = "CODEG_SRN_RELAY_SUFFIX";
+/// Set (to anything) in debug builds: SpaceRing relays may also be plain
+/// HTTP ones on this machine.
+pub const RELAY_LOOPBACK_ENV: &str = "CODEG_SRN_RELAY_LOOPBACK";
 
 /// A clock this far from SpaceRing's (either way) is flagged in the status.
 pub const CLOCK_SKEW_WARN_SECS: i64 = 300;
@@ -74,9 +80,26 @@ pub trait RelayAccount: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<RelayRegisterResponse, RelayApiError>>;
     fn relay_token<'a>(
         &'a self,
-        host_id: &'a str,
+        request: RelayTokenRequest,
         region: Option<&'a Origin>,
     ) -> BoxFuture<'a, Result<RelayTokenResponse, RelayApiError>>;
+}
+
+/// The selected relay region: its id, and its `api` origin, asked first
+/// for SpaceRing's relay requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedRegion {
+    pub id: String,
+    pub api: String,
+}
+
+impl SelectedRegion {
+    pub fn new(id: impl Into<String>, api: impl Into<String>) -> Self {
+        SelectedRegion {
+            id: id.into(),
+            api: api.into(),
+        }
+    }
 }
 
 impl RelayAccount for AccountService {
@@ -102,10 +125,10 @@ impl RelayAccount for AccountService {
 
     fn relay_token<'a>(
         &'a self,
-        host_id: &'a str,
+        request: RelayTokenRequest,
         region: Option<&'a Origin>,
     ) -> BoxFuture<'a, Result<RelayTokenResponse, RelayApiError>> {
-        Box::pin(AccountService::relay_token(self, host_id, region))
+        Box::pin(AccountService::relay_token(self, request, region))
     }
 }
 
@@ -121,6 +144,11 @@ pub struct SrnToken {
     pub tier: String,
     /// The relay region config revision SpaceRing serves now, when it said.
     pub regions_rev: Option<u64>,
+    /// The SpaceRing account the token is for: its `sub` claim, read
+    /// without checking the signature (the relay checks it, and refuses a
+    /// login whose token is not this account's). `None` when the token
+    /// names none.
+    pub account: Option<String>,
     /// Unix seconds this Host got it.
     received_at: i64,
     /// Added to the refresh lead; chosen once per token so the many Hosts
@@ -136,6 +164,7 @@ impl std::fmt::Debug for SrnToken {
             .field("limits", &self.limits)
             .field("tier", &self.tier)
             .field("regions_rev", &self.regions_rev)
+            .field("account", &self.account)
             .field("received_at", &self.received_at)
             .field("jitter", &self.jitter)
             .finish()
@@ -145,6 +174,7 @@ impl std::fmt::Debug for SrnToken {
 impl SrnToken {
     fn new(answer: RelayTokenResponse, received_at: i64, jitter: i64) -> Self {
         SrnToken {
+            account: token_subject(&answer.token),
             token: answer.token,
             expires_at: answer.expires_at,
             limits: Limits {
@@ -178,9 +208,13 @@ impl SrnToken {
     }
 }
 
-/// A token and the sign-in it was given to.
+/// A token, the sign-in it was given to and the region it named.
 struct CachedToken {
     sign_in: SignIn,
+    /// The region id the request named: SpaceRing records it, and the
+    /// mobile app dials that region's nodes first, so a token asked for
+    /// before the owner chose another region is asked for again.
+    region: Option<String>,
     token: SrnToken,
 }
 
@@ -198,7 +232,8 @@ struct Inflight {
 /// SpaceRing relay tokens for one Host identity.
 pub struct SrnTokenSource {
     inner: Arc<Inner>,
-    relay_suffix: String,
+    /// Plain HTTP relays on loopback may have a token too.
+    allow_loopback: bool,
 }
 
 /// What a request in flight works with: shared with the task that makes it,
@@ -208,8 +243,9 @@ struct Inner {
     identity: Arc<HostIdentity>,
     host_name: Mutex<String>,
     register_allowed: AtomicBool,
-    /// The selected relay region's entry, asked first.
-    region_api: Mutex<Option<Origin>>,
+    /// The selected relay region: its entry, asked first, and its id, sent
+    /// with token requests.
+    region: Mutex<Option<(String, Option<Origin>)>>,
     /// Told when a token names a newer region config.
     regions: Mutex<Option<Arc<SrnRegions>>>,
     /// Used only during the same sign-in.
@@ -244,20 +280,20 @@ impl SrnTokenSource {
                 identity,
                 host_name: Mutex::new(host_name.into()),
                 register_allowed: AtomicBool::new(register_allowed),
-                region_api: Mutex::new(None),
+                region: Mutex::new(None),
                 regions: Mutex::new(None),
                 cache: Mutex::new(None),
                 inflight: Mutex::new(None),
                 next_request: AtomicU64::new(0),
             }),
-            relay_suffix: configured_relay_suffix(),
+            allow_loopback: loopback_relays_allowed(),
         }
     }
 
-    /// Accept relays under `suffix` instead (tests run relays on loopback).
+    /// Accept relays on loopback too (tests run them there).
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn with_relay_suffix(mut self, suffix: &str) -> Self {
-        self.relay_suffix = suffix.to_string();
+    pub fn with_loopback_relays(mut self) -> Self {
+        self.allow_loopback = true;
         self
     }
 
@@ -280,25 +316,29 @@ impl SrnTokenSource {
         self.inner.register_allowed.store(allowed, Ordering::SeqCst);
     }
 
-    /// The selected relay region's `api` origin, asked first for
+    /// The selected relay region. Its `api` origin is asked first for
     /// `relay/hosts` and `relay/token` (the main site after it when it does
-    /// not answer or answers 5xx). `None`: the main site only. An origin
-    /// that is not one is not used.
-    pub fn set_region_api(&self, api: Option<String>) {
-        let origin = api.and_then(|api| match Origin::parse(&api) {
-            Ok(origin) => Some(origin),
-            Err(reason) => {
-                tracing::warn!("[relay] region entry {api} is not used: {reason}");
-                None
-            }
+    /// not answer or answers 5xx; an origin that is not one is not used),
+    /// and its id goes with every token request. `None`: the main site
+    /// only, and no region named.
+    pub fn set_region(&self, region: Option<SelectedRegion>) {
+        let region = region.map(|SelectedRegion { id, api }| {
+            let origin = match Origin::parse(&api) {
+                Ok(origin) => Some(origin),
+                Err(reason) => {
+                    tracing::warn!("[relay] region entry {api} is not used: {reason}");
+                    None
+                }
+            };
+            (id, origin)
         });
-        *lock(&self.inner.region_api) = origin;
+        *lock(&self.inner.region) = region;
     }
 
-    /// Whether a token may go to the relay at `origin` (normalized), by this
-    /// source's suffix ([`srn_relay_allowed`]).
+    /// Whether a token may go to the relay at `origin` (normalized)
+    /// ([`srn_relay_allowed`]).
     pub fn relay_allowed(&self, origin: &str) -> bool {
-        srn_relay_allowed(origin, &self.relay_suffix)
+        srn_relay_allowed(origin, self.allow_loopback)
     }
 
     /// The last token SpaceRing gave the sign-in in effect now (it may have
@@ -343,9 +383,10 @@ impl SrnTokenSource {
             self.invalidate();
             return Err(relay_api_error(&RelayApiError::SignedOut));
         };
+        let region = inner.region_id();
         let cached = lock(&inner.cache)
             .as_ref()
-            .filter(|cached| cached.sign_in == sign_in)
+            .filter(|cached| cached.sign_in == sign_in && cached.region == region)
             .map(|cached| cached.token.clone());
         if let Some(cached) = cached {
             if cached.usable(server_now())
@@ -387,8 +428,24 @@ impl Inner {
         self.register_allowed.load(Ordering::SeqCst)
     }
 
+    fn region_id(&self) -> Option<String> {
+        lock(&self.region).as_ref().map(|(id, _)| id.clone())
+    }
+
     fn region_api(&self) -> Option<Origin> {
-        lock(&self.region_api).clone()
+        lock(&self.region).as_ref().and_then(|(_, api)| api.clone())
+    }
+
+    /// `relay/token`'s body: this Host, its Noise key bound to its identity
+    /// (the same binding every msg2 carries), and the selected region.
+    fn token_request(&self) -> RelayTokenRequest {
+        let noise_pk = self.identity.noise_pk();
+        RelayTokenRequest {
+            host_id: self.identity.host_id(),
+            noise_pk: b64u_encode(noise_pk),
+            noise_sig: b64u_encode(self.identity.sign_noise_binding(&noise_pk)),
+            region: self.region_id(),
+        }
     }
 
     /// The request in flight for `sign_in`, or a new one. A request of an
@@ -425,13 +482,18 @@ impl Inner {
 
     /// Asks SpaceRing for a token for `sign_in` and caches it under it.
     async fn fetch(&self, sign_in: SignIn) -> Result<SrnToken, LinkError> {
-        let host_id = self.identity.host_id();
+        let request = self.token_request();
+        let named = request.region.clone();
         let region = self.region_api();
-        let answer = match self.account.relay_token(&host_id, region.as_ref()).await {
+        let answer = match self
+            .account
+            .relay_token(request.clone(), region.as_ref())
+            .await
+        {
             Err(RelayApiError::HostNotRegistered) if self.register_allowed() => {
                 let name = lock(&self.host_name).clone();
                 self.register(&name, Some(sign_in)).await?;
-                self.account.relay_token(&host_id, region.as_ref()).await
+                self.account.relay_token(request, region.as_ref()).await
             }
             other => other,
         };
@@ -446,6 +508,7 @@ impl Inner {
         let token = SrnToken::new(answer, server_now(), jitter);
         *lock(&self.cache) = Some(CachedToken {
             sign_in,
+            region: named,
             token: token.clone(),
         });
         self.note_regions_rev(token.regions_rev);
@@ -578,62 +641,20 @@ pub fn relay_api_error(error: &RelayApiError) -> LinkError {
     }
 }
 
-/// Whether an SRN token may go to the relay at `origin` (normalized): HTTPS
-/// and a host ending with `suffix`. Plain HTTP only for a loopback relay,
-/// which the production suffix never matches.
-pub fn srn_relay_allowed(origin: &str, suffix: &str) -> bool {
-    let Some((scheme, authority)) = origin.split_once("://") else {
-        return false;
-    };
-    let host = host_of(authority);
-    if host.is_empty() || suffix.is_empty() || !host.ends_with(suffix) {
-        return false;
-    }
-    // A suffix with a leading dot names subdomains only; without one (a
-    // debug override such as `127.0.0.1`) it must match the whole host or a
-    // whole label.
-    if !suffix.starts_with('.') && host != suffix && !host.ends_with(&format!(".{suffix}")) {
-        return false;
-    }
-    match scheme {
-        "https" => true,
-        "http" => is_loopback_origin(origin),
-        _ => false,
-    }
+/// Whether an SRN token may go to the relay at `origin` (normalized): over
+/// HTTPS, whatever the domain (which relays are SpaceRing's is the region
+/// config's say). Plain HTTP only to a loopback relay, when `allow_loopback`.
+pub fn srn_relay_allowed(origin: &str, allow_loopback: bool) -> bool {
+    origin.starts_with("https://")
+        || (allow_loopback && origin.starts_with("http://") && is_loopback_origin(origin))
 }
 
-/// The host of a normalized origin's authority (IPv6 keeps its brackets).
-fn host_of(authority: &str) -> &str {
-    if authority.starts_with('[') {
-        return match authority.find(']') {
-            Some(end) => &authority[..=end],
-            None => authority,
-        };
-    }
-    match authority.rsplit_once(':') {
-        Some((host, _port)) => host,
-        None => authority,
-    }
-}
-
-/// The relay host suffix `CODEG_SRN_RELAY_SUFFIX` names, in a debug build
-/// that sets it; never in a release build. The region config's rules follow
-/// it too (`srn_regions::configured_rules`).
-pub(crate) fn relay_suffix_override() -> Option<String> {
-    #[cfg(debug_assertions)]
-    {
-        if let Ok(value) = std::env::var(RELAY_SUFFIX_ENV) {
-            let value = value.trim().to_ascii_lowercase();
-            if !value.is_empty() {
-                return Some(value);
-            }
-        }
-    }
-    None
-}
-
-fn configured_relay_suffix() -> String {
-    relay_suffix_override().unwrap_or_else(|| codeg_relay_proto::SRN_RELAY_HOST_SUFFIX.to_string())
+/// Whether SpaceRing's relays may be plain HTTP ones on this machine: only
+/// in a debug build with [`RELAY_LOOPBACK_ENV`] set. The region config's
+/// rules follow it too (`srn_regions::configured_rules`).
+pub(crate) fn loopback_relays_allowed() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var(RELAY_LOOPBACK_ENV).is_ok_and(|value| !value.trim().is_empty())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -699,15 +720,28 @@ fn skew_of(server: i64, local: i64) -> i64 {
     }
 }
 
-/// The `iat` claim of a compact JWS (protocol §8.2), unverified: only used
-/// to read SpaceRing's clock.
-fn token_issued_at(token: &str) -> Option<i64> {
+/// The claims of a compact JWS (protocol §8.2), unverified.
+fn token_claims(token: &str) -> Option<serde_json::Value> {
     let mut parts = token.split('.');
     let (_header, payload) = (parts.next()?, parts.next()?);
     parts.next()?;
     let bytes = b64u_decode(payload).ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get("iat")?.as_i64()
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The `iat` claim of a token, unverified: only used to read SpaceRing's
+/// clock.
+fn token_issued_at(token: &str) -> Option<i64> {
+    token_claims(token)?.get("iat")?.as_i64()
+}
+
+/// The `sub` claim of a token (the SpaceRing account, a decimal number),
+/// unverified.
+fn token_subject(token: &str) -> Option<String> {
+    let claims = token_claims(token)?;
+    let sub = claims.get("sub")?.as_str()?;
+    (!sub.is_empty() && sub.len() <= 20 && sub.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| sub.to_string())
 }
 
 /// A scripted SpaceRing account for the relay runtime's tests.
@@ -721,7 +755,7 @@ pub mod testing {
     use crate::harness::origin::Origin;
     use crate::srn::{
         RelayApiError, RelayLimits, RelayRegisterRequest, RelayRegisterResponse,
-        RelayRegisterStatus, RelayTokenResponse,
+        RelayRegisterStatus, RelayTokenRequest, RelayTokenResponse,
     };
 
     use super::{BoxFuture, RelayAccount, SignIn};
@@ -739,6 +773,7 @@ pub mod testing {
         token_calls: AtomicUsize,
         token_delay: Mutex<Option<Duration>>,
         regions_named: Mutex<Vec<Option<String>>>,
+        token_requests: Mutex<Vec<RelayTokenRequest>>,
     }
 
     impl FakeAccount {
@@ -753,6 +788,7 @@ pub mod testing {
                 token_calls: AtomicUsize::new(0),
                 token_delay: Mutex::new(None),
                 regions_named: Mutex::new(Vec::new()),
+                token_requests: Mutex::new(Vec::new()),
             }
         }
 
@@ -793,6 +829,11 @@ pub mod testing {
         /// The region entry each request named, in order.
         pub fn regions_named(&self) -> Vec<Option<String>> {
             self.regions_named.lock().unwrap().clone()
+        }
+
+        /// The body of every `relay_token` request, in order.
+        pub fn token_requests(&self) -> Vec<RelayTokenRequest> {
+            self.token_requests.lock().unwrap().clone()
         }
     }
 
@@ -843,10 +884,11 @@ pub mod testing {
 
         fn relay_token<'a>(
             &'a self,
-            _host_id: &'a str,
+            request: RelayTokenRequest,
             region: Option<&'a Origin>,
         ) -> BoxFuture<'a, Result<RelayTokenResponse, RelayApiError>> {
             self.token_calls.fetch_add(1, Ordering::SeqCst);
+            self.token_requests.lock().unwrap().push(request);
             self.regions_named
                 .lock()
                 .unwrap()
@@ -887,7 +929,6 @@ mod tests {
     fn source(account: Arc<FakeAccount>, register_allowed: bool) -> SrnTokenSource {
         let identity = Arc::new(HostIdentity::generate().unwrap());
         SrnTokenSource::with_account(account, identity, "My Mac", register_allowed)
-            .with_relay_suffix(".relay.codeg.app")
     }
 
     fn token_at(expires_at: i64, received_at: i64, jitter: i64) -> SrnToken {
@@ -895,39 +936,34 @@ mod tests {
     }
 
     #[test]
-    fn tokens_go_only_to_spacering_relays() {
-        let suffix = ".relay.codeg.app";
-        assert!(srn_relay_allowed("https://kr-1.relay.codeg.app", suffix));
-        assert!(srn_relay_allowed("https://ap-1.relay.codeg.app", suffix));
-        assert!(srn_relay_allowed("https://kr-1.relay.codeg.app:8443", suffix));
-        assert!(!srn_relay_allowed("https://relay.codeg.app", suffix));
-        assert!(!srn_relay_allowed("https://codeg.app", suffix));
-        assert!(!srn_relay_allowed("https://evilrelay.codeg.app", suffix));
-        assert!(!srn_relay_allowed(
-            "https://kr-1.relay.codeg.app.evil.com",
-            suffix
-        ));
-        assert!(!srn_relay_allowed("http://kr-1.relay.codeg.app", suffix));
-        // The API's domain is not a relay's.
-        assert!(!srn_relay_allowed("https://cn.spacering.net", suffix));
-        assert!(!srn_relay_allowed("https://relay.example.com", suffix));
-        assert!(!srn_relay_allowed("https://relay.example.com", ""));
-        // A debug override naming a loopback relay.
-        assert!(srn_relay_allowed("http://127.0.0.1:9000", "127.0.0.1"));
-        assert!(srn_relay_allowed("http://localhost:9000", "localhost"));
-        assert!(!srn_relay_allowed("http://notlocalhost:9000", "localhost"));
-        assert!(!srn_relay_allowed("http://relay.test:9000", "relay.test"));
-        assert!(srn_relay_allowed("https://relay.test", "relay.test"));
+    fn tokens_go_to_any_domain_over_https_only() {
+        for origin in [
+            "https://kr-1.relay.codeg.app",
+            "https://relay.example.com",
+            "https://relay.example.com:8443",
+        ] {
+            assert!(srn_relay_allowed(origin, false), "{origin}");
+        }
+        for origin in [
+            "http://kr-1.relay.codeg.app",
+            "http://relay.example.com",
+            "http://notlocalhost:9000",
+            "ws://127.0.0.1:9000",
+            "relay.example.com",
+            "",
+        ] {
+            assert!(!srn_relay_allowed(origin, true), "{origin}");
+        }
+        // Relays on this machine: a debug build that allows them.
+        for origin in ["http://127.0.0.1:9000", "http://localhost:9000"] {
+            assert!(srn_relay_allowed(origin, true), "{origin}");
+            assert!(!srn_relay_allowed(origin, false), "{origin}");
+        }
 
         let account = Arc::new(FakeAccount::signed_in(SRN));
         let source = source(account, false);
-        assert!(source.relay_allowed("https://jp-1.relay.codeg.app"));
-        assert!(!source.relay_allowed("https://relay.example.com"));
-    }
-
-    #[test]
-    fn the_production_suffix_is_spacerings_relay_domain() {
-        assert_eq!(codeg_relay_proto::SRN_RELAY_HOST_SUFFIX, ".relay.codeg.app");
+        assert!(source.relay_allowed("https://relay.example.com"));
+        assert!(!source.relay_allowed("http://relay.example.com"));
     }
 
     #[test]
@@ -1136,15 +1172,15 @@ mod tests {
         account.set_fallback(token_answer("t", unix_now() + 21_600));
         let source = source(account.clone(), true);
         source.token().await.unwrap();
-        source.set_region_api(Some("https://cn.spacering.net".into()));
+        source.set_region(Some(SelectedRegion::new("cn", "https://cn.spacering.net")));
         source.invalidate();
         source.token().await.unwrap();
         source.ensure_registered("Mac").await.unwrap();
         // not an origin: the main site only
-        source.set_region_api(Some("cn.spacering.net/x".into()));
+        source.set_region(Some(SelectedRegion::new("cn", "cn.spacering.net/x")));
         source.invalidate();
         source.token().await.unwrap();
-        source.set_region_api(None);
+        source.set_region(None);
         source.invalidate();
         source.token().await.unwrap();
         assert_eq!(
@@ -1157,6 +1193,68 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn choosing_another_region_asks_for_a_token_naming_it() {
+        let account = Arc::new(FakeAccount::signed_in(SRN));
+        account.set_fallback(token_answer("t", unix_now() + 21_600));
+        let source = source(account.clone(), false);
+        source.set_region(Some(SelectedRegion::new("kr", "https://kr.spacering.net")));
+        source.token().await.unwrap();
+        source.token().await.unwrap();
+        assert_eq!(account.token_calls(), 1, "the same region reuses the token");
+        source.set_region(Some(SelectedRegion::new("jp", "https://jp.spacering.net")));
+        source.token().await.unwrap();
+        let named: Vec<_> = account
+            .token_requests()
+            .into_iter()
+            .map(|request| request.region)
+            .collect();
+        assert_eq!(named, vec![Some("kr".to_string()), Some("jp".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_token_request_binds_the_noise_key_and_names_the_region() {
+        let account = Arc::new(FakeAccount::signed_in(SRN));
+        account.set_fallback(token_answer("t", unix_now() + 21_600));
+        let source = source(account.clone(), false);
+        source.token().await.unwrap();
+        source.set_region(Some(SelectedRegion::new("kr", "https://kr.spacering.net")));
+        source.invalidate();
+        source.token().await.unwrap();
+
+        let identity = source.identity().clone();
+        let requests = account.token_requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.host_id, identity.host_id());
+            assert_eq!(request.noise_pk, b64u_encode(identity.noise_pk()));
+            // The binding msg2 carries, which SpaceRing checks against the
+            // registered identity key.
+            let sig = codeg_relay_proto::b64u_decode_array::<64>(&request.noise_sig).unwrap();
+            assert!(codeg_relay_proto::verify_noise_binding(
+                &identity.ed25519_pk(),
+                &identity.noise_pk(),
+                &sig
+            ));
+        }
+        assert_eq!(requests[0].region, None);
+        assert_eq!(requests[1].region.as_deref(), Some("kr"));
+    }
+
+    #[test]
+    fn a_token_tells_the_account_it_is_for() {
+        let claims = |json: &str| format!("e30.{}.c2ln", b64u_encode(json));
+        let token = |json: &str| SrnToken::new(token_answer(&claims(json), 1), 0, 0);
+        assert_eq!(
+            token(r#"{"sub":"1234","iat":1}"#).account.as_deref(),
+            Some("1234")
+        );
+        assert_eq!(token(r#"{"iat":1}"#).account, None);
+        assert_eq!(token(r#"{"sub":"12a"}"#).account, None);
+        assert_eq!(token(r#"{"sub":1234}"#).account, None);
+        assert_eq!(token_at(1, 0, 0).account, None);
     }
 
     #[tokio::test]
@@ -1194,7 +1292,7 @@ mod tests {
         assert!(backend.fetches().is_empty());
 
         // a newer one: fetched, from the selected region's entry first
-        source.set_region_api(Some("https://spacering.net".into()));
+        source.set_region(Some(SelectedRegion::new("main", "https://spacering.net")));
         let mut answer = token_answer("t2", unix_now() + 21_600);
         answer.regions_rev = Some(7);
         account.push_token(Ok(answer));

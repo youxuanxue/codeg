@@ -4,6 +4,7 @@ import * as React from "react"
 import { Popover as PopoverPrimitive } from "radix-ui"
 
 import { useOverlayPortalContainer } from "@/components/ui/overlay-portal-container"
+import { useOverlaySafeArea } from "@/components/ui/overlay-safe-area"
 import { useNestedLayerDismissGuard } from "@/hooks/use-nested-layer-dismiss-guard"
 import { detectEnvironment } from "@/lib/transport/detect"
 import { cn } from "@/lib/utils"
@@ -98,19 +99,24 @@ function PopoverContent({
   // a long list actually scrolls it; inside a Drawer it is the drawer's popup.
   // `null` elsewhere = portal to the body.
   const container = useOverlayPortalContainer()
+  const safeArea = useOverlaySafeArea()
   return (
     <PopoverPrimitive.Portal container={container ?? undefined}>
       <PopoverPrimitive.Content
         data-slot="popover-content"
         align={align}
         sideOffset={sideOffset}
+        collisionBoundary={safeArea}
         ref={setNode}
         onPointerDownOutside={(event) => {
           onPointerDownOutside?.(event)
           guardOutsidePress(event)
         }}
+        // `transition-none`: the duration is for coming and going. Left to the
+        // browser's own `transition-property: all`, it would draw out every
+        // change of the box's size as well.
         className={cn(
-          "bg-popover text-popover-foreground data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 data-closed:zoom-out-95 data-open:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 ring-foreground/5 flex flex-col gap-4 rounded-2xl p-4 text-sm shadow-2xl ring-1 duration-100 z-50 w-72 origin-(--radix-popover-content-transform-origin) outline-hidden",
+          "bg-popover text-popover-foreground data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 data-closed:zoom-out-95 data-open:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 ring-foreground/5 flex flex-col gap-4 rounded-2xl p-4 text-sm shadow-2xl ring-1 transition-none duration-100 z-50 w-72 origin-(--radix-popover-content-transform-origin) outline-hidden",
           className
         )}
         {...props}

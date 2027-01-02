@@ -11,6 +11,8 @@ import {
   X,
 } from "lucide-react"
 import {
+  COLUMN_LABEL_KEYS,
+  SECTION_COLUMN_IDS,
   groupTasksByColumn,
   type BoardColumnId,
 } from "@/components/tasks/board-columns"
@@ -44,28 +46,7 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { GIT_TOOLBAR_ICON_BUTTON_CLASS } from "./git-toolbar-controls"
 import { AuxPanelNoFolderEmpty } from "./aux-panel-no-folder-empty"
 
-/**
- * The board's four columns, stacked — in the order a glance down a sidebar
- * wants them: what is waiting on you, what is running, what is queued, and
- * what is finished. (The board reads them left to right in workflow order; a
- * column of sections reads top-down, and the top is what gets seen.)
- */
-const SECTION_ORDER: readonly BoardColumnId[] = [
-  "attention",
-  "inProgress",
-  "todo",
-  "done",
-]
-
-/** The board's own column names and marker tones, so a section reads as the
- *  column it is. */
-const SECTION_LABEL_KEYS = {
-  todo: "colTodo",
-  inProgress: "colInProgress",
-  attention: "colAttention",
-  done: "colDone",
-} as const satisfies Record<BoardColumnId, string>
-
+/** The board's own marker tones, so a section reads as the column it is. */
 const SECTION_TONE: Record<BoardColumnId, string> = {
   todo: "bg-muted-foreground/50",
   inProgress: "bg-primary",
@@ -86,7 +67,7 @@ const SECTION_TONE: Record<BoardColumnId, string> = {
 export function TasksAuxTab() {
   const t = useTranslations("Tasks")
   const tAux = useTranslations("Folder.auxPanel")
-  const { tasks, loading, refetch } = useTasksView()
+  const { tasks, loading, refreshTasks, addTask } = useTasksView()
   const projectFolderId = useActiveProjectFolderId()
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   const { setRoute } = useWorkbenchRoute()
@@ -154,7 +135,8 @@ export function TasksAuxTab() {
 
   const { handlersFor, openDetail, openNewTask, dialogs } = useTaskDialogs({
     tasks,
-    refetch,
+    refreshTasks,
+    addTask,
     folderNames,
     defaultFolderId: projectFolderId,
   })
@@ -173,19 +155,49 @@ export function TasksAuxTab() {
     })
   }, [])
 
-  if (projectFolderId == null) return <AuxPanelNoFolderEmpty />
+  if (projectFolderId == null) {
+    return <AuxPanelNoFolderEmpty />
+  }
 
-  const shownSections = SECTION_ORDER.filter(
+  const shownSections = SECTION_COLUMN_IDS.filter(
     (column) => columns[column].length > 0
   )
   const hasAnyTask = projectTasks.length > 0
+
+  // At the end of the search band.
+  const actions = (
+    <>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className={GIT_TOOLBAR_ICON_BUTTON_CLASS}
+        title={t("new")}
+        aria-label={t("new")}
+        onClick={() => openNewTask()}
+      >
+        <Plus className="size-3.5" aria-hidden />
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className={cn(GIT_TOOLBAR_ICON_BUTTON_CLASS, "-mr-1")}
+        title={tAux("openFullPage")}
+        aria-label={tAux("openFullPage")}
+        onClick={openBoard}
+      >
+        <SquareArrowOutUpRight className="size-3.5" aria-hidden />
+      </Button>
+    </>
+  )
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* The h-10 band every aux tab opens with: the search where the changes
           tab keeps its commit field, then the two actions. */}
       <div className="flex h-10 shrink-0 items-center gap-1 border-b border-border/50 pl-2 pr-2">
-        <InputGroup className="h-7 min-w-0 flex-1 rounded-full">
+        <InputGroup className="h-7 min-w-0 flex-1 rounded-4xl">
           <InputGroupAddon align="inline-start">
             <Search className="size-3.5" aria-hidden />
           </InputGroupAddon>
@@ -220,28 +232,7 @@ export function TasksAuxTab() {
           onValueChange={saveTasksTimeFilter}
           compact
         />
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className={GIT_TOOLBAR_ICON_BUTTON_CLASS}
-          title={t("new")}
-          aria-label={t("new")}
-          onClick={() => openNewTask()}
-        >
-          <Plus className="size-3.5" aria-hidden />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className={cn(GIT_TOOLBAR_ICON_BUTTON_CLASS, "-mr-1")}
-          title={tAux("openFullPage")}
-          aria-label={tAux("openFullPage")}
-          onClick={openBoard}
-        >
-          <SquareArrowOutUpRight className="size-3.5" aria-hidden />
-        </Button>
+        {actions}
       </div>
 
       {loading && tasks.length === 0 ? (
@@ -324,17 +315,17 @@ export function TasksAuxTab() {
                     />
                     <span
                       className={cn(
-                        "h-3.5 w-[3px] shrink-0 rounded-full",
+                        "h-3.5 w-[3px] shrink-0 rounded-4xl",
                         SECTION_TONE[column]
                       )}
                       aria-hidden="true"
                     />
                     <span className="text-xs font-semibold">
-                      {t(SECTION_LABEL_KEYS[column])}
+                      {t(COLUMN_LABEL_KEYS[column])}
                     </span>
                     <span
                       className={cn(
-                        "rounded-full px-1.5 py-0.5 text-[0.625rem] leading-none tabular-nums",
+                        "rounded-4xl px-1.5 py-0.5 text-[0.625rem] leading-none tabular-nums",
                         column === "attention"
                           ? "bg-amber-500/15 font-semibold text-amber-600 dark:text-amber-400"
                           : "bg-muted/70 font-medium text-muted-foreground"

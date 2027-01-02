@@ -2,10 +2,23 @@
 status: approved
 approved_by: feng
 approved_at: 2026-11-21
-approval_source: 本会话明确指令，见下方原话
+updated_at: 2027-01-02
+approval_source: 本会话明确指令（2027-01-02 上游 v0.62.1+ 对齐 A1 修订）
 ---
 
 # 原生 Antigravity ACP 接入
+
+> 2027-01-02 修订（见 `docs/decisions/decided.md` A1）：上游已退役旧 Python ACP 服务端并引入统一 `sources` / `home_view` / `agent_auth` / `AgentDistribution::Binary`（1.6.7，自动回退 PATH）。本仓收敛至上游新架构，退役旧 `antigravity-config-panel.tsx`、`acp_sync_antigravity_settings`、410 路由与 `oauth-business`，并保留以下核心不变量：
+> 1. `GOOGLE_GEMINI_BASE_URL` 自定义端点保留在 `AntigravityKeyWay` UI 与 `dialect/antigravity/launch.rs` 清理策略中（留空、切换模式或走网关时清除继承值）。
+> 2. 保留 `~/.gemini/.env` 凭据继承与 `AGY_AUTH_METHOD=gemini-api-key` 自动推断（PR #47），在 `commands/acp/env.rs` 与 `sources/own.rs` 保持一致。
+> 3. 保留扩展环境变量隔离（`antigravity_protected_env`），禁止扩展覆盖 Antigravity 的家目录、凭据与网关变量。
+> 4. 非 OAuth 握手认证（`gemini-api-key` / `agent-platform`）保持 `required: true`，认证失败拒绝启动、不静默回退到另一账户。
+> 5. 默认家目录登出除删除 `antigravity-oauth-token` 文件外，额外调用 ACP `logout` RPC 清理系统钥匙串。
+> 6. 保留 `antigravity-cli` 与 `antigravity-acp` 双历史目录读取与回归测试。
+
+---
+
+历史背景（2026-11-21 原批准记录）：
 
 用户授权原话：
 > 那就直接在 Codeg 里接入原生 agy acp，补齐 TokenKey API Key、认证模式和自定义 endpoint 的配置传递，补回归测试，跑 xj-review 后单独提交 PR，盯 CI 到全绿。

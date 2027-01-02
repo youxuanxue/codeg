@@ -17,17 +17,15 @@ import {
 } from "@/contexts/acp-connections-context"
 import { EMPTY_ATTENTION_INDEX } from "@/lib/conversation-attention"
 import {
-  StaticDelegationProvider,
-  type DelegationContextValue,
-} from "@/contexts/delegation-context"
-import {
   StaticWorkspaceActionsProvider,
   type WorkspaceActionsValue,
 } from "@/contexts/workspace-context"
 import {
-  adaptMessageTurn,
+  adaptTimelineTurn,
   type AdaptedContentPart,
 } from "@/lib/adapters/ai-elements-adapter"
+import type { Item } from "@/lib/agent-contract"
+import { adaptLegacyTurn } from "@/lib/adapters/__fixtures__/legacy-turn"
 import {
   MOCKUP_ADAPTER_TEXT,
   MOCKUP_ASSISTANT_TURN,
@@ -50,12 +48,6 @@ const STORE: ConnectionStoreApi = {
   subscribeActiveKey: () => () => {},
   getAttention: () => EMPTY_ATTENTION_INDEX,
   subscribeAttention: () => () => {},
-}
-const DELEGATION: DelegationContextValue = {
-  findByParentToolUseId: () => undefined,
-  findByChildConversationId: () => undefined,
-  findByTaskId: () => undefined,
-  bindingsForParent: () => [],
 }
 const WORKSPACE = new Proxy(
   {},
@@ -90,19 +82,17 @@ function withProviders(
   return (
     <NextIntlClientProvider locale="en" messages={enMessages}>
       <StaticConnectionStoreProvider store={STORE}>
-        <StaticDelegationProvider value={DELEGATION}>
-          <StaticWorkspaceActionsProvider value={WORKSPACE}>
-            <ActivityLiveProvider
-              value={{
-                awaitingToolCallId,
-                awaitingUser: awaitingToolCallId !== null,
-                approvals,
-              }}
-            >
-              {ui}
-            </ActivityLiveProvider>
-          </StaticWorkspaceActionsProvider>
-        </StaticDelegationProvider>
+        <StaticWorkspaceActionsProvider value={WORKSPACE}>
+          <ActivityLiveProvider
+            value={{
+              awaitingToolCallId,
+              awaitingUser: awaitingToolCallId !== null,
+              approvals,
+            }}
+          >
+            {ui}
+          </ActivityLiveProvider>
+        </StaticWorkspaceActionsProvider>
       </StaticConnectionStoreProvider>
     </NextIntlClientProvider>
   )
@@ -126,7 +116,7 @@ function turn(blocks: ContentBlock[], id = "t"): MessageTurn {
 }
 
 function parts(t: MessageTurn, live = false, inProgress?: string[]) {
-  return adaptMessageTurn(
+  return adaptLegacyTurn(
     t,
     MOCKUP_ADAPTER_TEXT,
     live,
@@ -212,7 +202,7 @@ describe("a folded turn", () => {
     toolResult(id, JSON.stringify(report)),
   ]
 
-  it("keeps the check whose sub-agent waits on the user under its header", () => {
+  it("hides every step under its header, a check waiting on the user too", () => {
     renderUi(
       <Round
         parts={parts(
@@ -235,20 +225,9 @@ describe("a folded turn", () => {
     )
     expect(screen.getAllByText(/^Waiting for task/)).toHaveLength(2)
     fireEvent.click(screen.getByRole("button", { name: "Activity" }))
-    expect(screen.getByText("#aaaa1111")).toBeTruthy()
-    expect(
-      rowOf("Waiting for task #aaaa1111 result").getAttribute("data-status")
-    ).toBe("awaiting")
-    expect(screen.queryByText("#bbbb2222")).toBeNull()
-    expect(screen.queryByText("Waiting for task #bbbb2222 result")).toBeNull()
-    // What stays in view is no list of the turn's steps: it has no end mark.
-    const lists = document.querySelectorAll(".activity-timeline")
-    expect(lists).toHaveLength(1)
-    expect(lists[0]).not.toHaveAttribute("data-end")
-    // It hangs under the header as the open list does: a step's gap below
-    // it, the rail running up to it (globals.css), no margin of its own.
-    expect(lists[0]).toHaveAttribute("data-headed")
-    expect(lists[0]!.className.split(/\s+/)).not.toContain("mt-2")
+    expect(screen.queryByText(/^Waiting for task/)).toBeNull()
+    expect(screen.queryByText("#aaaa1111")).toBeNull()
+    expect(document.querySelector(".activity-timeline")).toBeNull()
   })
 })
 
@@ -588,6 +567,58 @@ describe("approval chips", () => {
     expect(within(row).getAllByText("declined")).toHaveLength(1)
   })
 
+  it("says that nobody was there to answer, whatever became of the call", () => {
+    const REFUSED = turn([
+      toolUse("c1", "Bash", { command: "rm -rf build" }),
+      toolResult("c1", "Error: tool call was not run", true),
+    ])
+    renderUi(<Round parts={parts(REFUSED)} />, null, {
+      c1: { ...record("c1", "reject_once"), origin: "unattended" },
+    })
+    const row = within(rowOf("rm -rf build"))
+    const chip = row.getByText("no one answered, declined")
+    expect(chip.getAttribute("title")).toContain("after 10 minutes")
+  })
+
+  it("says that a call was approved as its parent's would be", () => {
+    const ALLOWED = turn([
+      toolUse("c1", "Bash", { command: "pnpm build" }),
+      toolResult("c1", "built"),
+    ])
+    renderUi(<Round parts={parts(ALLOWED)} />, null, {
+      c1: { ...record("c1", "allow_once"), origin: "parent" },
+    })
+    const chip = within(rowOf("pnpm build")).getByText("approved once")
+    expect(chip.getAttribute("title")).toContain(
+      "as in the session that started it"
+    )
+  })
+
+  it("says that the agent's own reviewer decided, and why", () => {
+    const REVIEWED = turn([
+      toolUse("c1", "Bash", { command: "pnpm build" }),
+      toolResult("c1", "built"),
+      { type: "text", text: "And now:" },
+      toolUse("c2", "Bash", { command: "rm -rf build" }),
+      toolResult("c2", "Error: tool call was not run", true),
+    ])
+    const review = (toolCallId: string, optionKind: string) => ({
+      ...record(toolCallId, optionKind),
+      option_name: "Risk: low",
+      origin: "auto_review",
+    })
+    renderUi(<Round parts={parts(REVIEWED)} />, null, {
+      c1: review("c1", "allow_once"),
+      c2: review("c2", "reject_once"),
+    })
+    const chip = within(rowOf("pnpm build")).getByText("auto-approved")
+    expect(chip.getAttribute("title")).toMatch(/^Risk: low · /)
+    // The row says "declined"; the chip, that it was not the user.
+    expect(
+      within(rowOf("rm -rf build")).getByText("auto-review declined")
+    ).toBeTruthy()
+  })
+
   it("marks an approved call inside an opened group", () => {
     const RUN = turn([
       toolUse("c1", "Bash", { command: "pnpm lint" }),
@@ -692,6 +723,47 @@ describe("Claude Code's monitors and sandbox network requests", () => {
     expect(row.getAttribute("data-status")).toBe("succeeded")
     expect(within(row).getByText("registry.npmjs.org")).toBeTruthy()
     expect(within(row).getByText("approved once")).toBeTruthy()
+  })
+})
+
+describe("Codex's sleep", () => {
+  const sleep = (output: string) =>
+    turn([
+      toolUse("s1", "sleep", { duration_ms: 20000 }),
+      toolResult("s1", output),
+    ])
+
+  it("names its length, and opens to nothing once it ran its time", () => {
+    renderUi(
+      <Round
+        parts={parts(sleep("Wall time: 20.0 seconds\nSleep completed."))}
+      />
+    )
+    const row = rowOf("Wait")
+    expect(row.getAttribute("data-status")).toBe("succeeded")
+    expect(within(row).getByText("20s")).toBeTruthy()
+    expect(row.querySelector("[aria-expanded]")).toBeNull()
+  })
+
+  it("opens to why it woke early", () => {
+    renderUi(
+      <Round
+        parts={parts(
+          sleep("Wall time: 2.8 seconds\nSleep interrupted by new input.")
+        )}
+      />
+    )
+    const row = rowOf("Wait")
+    fireEvent.click(within(row).getAllByRole("button")[0]!)
+    expect(
+      within(row).getByText("Sleep interrupted by new input.")
+    ).toBeTruthy()
+    expect(within(row).queryByText(/duration_ms/)).toBeNull()
+  })
+
+  it("reads as interrupted when the user stopped it", () => {
+    renderUi(<Round parts={parts(sleep("aborted by user after 2.8s"))} />)
+    expect(rowOf("Wait").getAttribute("data-status")).toBe("cancelled")
   })
 })
 
@@ -960,7 +1032,7 @@ describe("a command group in a reply being written", () => {
         expect(header()).toHaveAccessibleName(/^Running 2 commands/)
         const member = rowOf("pnpm test")
         expect(member).toHaveAttribute("data-status", "running")
-        expect(within(member).getByText("background")).toBeTruthy()
+        expect(within(member).getByText("background · #bg-c2")).toBeTruthy()
         // A step follows it: no command joins it now.
         expect(footOf()).toHaveAttribute("data-marker", "foot")
         expect(within(footOf()!).getByRole("button")).toBe(fold())
@@ -988,15 +1060,14 @@ describe("a command group in a reply being written", () => {
         )
       })
 
-      it("turns at its foot, folded shows the command, while it is still the reply's last row", () => {
-        // Nothing after it yet: the next command may join it, and the one
-        // running is the step under way.
+      it("turns at its foot while it is still the reply's last row; folded, shows nothing under its header", () => {
+        // Nothing after it yet: the next command may join it.
         renderUi(
           <Round parts={parts(live(BACKGROUNDED), true)} completed={false} />
         )
         expect(footOf()).toHaveAttribute("data-marker", "working")
         fireEvent.click(header())
-        expect(rowOf("pnpm test")).toHaveAttribute("data-status", "running")
+        expect(screen.queryByText("pnpm test")).toBeNull()
         expect(screen.queryByText("pnpm lint")).toBeNull()
       })
 
@@ -1020,7 +1091,7 @@ describe("a command group in a reply being written", () => {
     })
   })
 
-  it("folded, shows the member that needs the user under its header", () => {
+  it("folded, keeps the member that needs the user inside", () => {
     renderUi(
       <Round parts={parts(LIVE, true, ["c3"])} completed={false} />,
       "c3"
@@ -1029,10 +1100,131 @@ describe("a command group in a reply being written", () => {
     fireEvent.click(header)
     const group = rowOf("Running 3 commands")
     expect(group.getAttribute("data-status")).toBe("awaiting")
-    const member = rowOf("rm -rf build")
-    expect(member.getAttribute("data-status")).toBe("awaiting")
-    expect(within(member).getByText("needs you")).toBeTruthy()
+    expect(screen.queryByText("rm -rf build")).toBeNull()
     expect(screen.queryByText("pnpm lint")).toBeNull()
+  })
+})
+
+describe("checks on several delegations in a reply being written", () => {
+  const live = (blocks: ContentBlock[]): MessageTurn => ({
+    id: "t-checks",
+    role: "assistant",
+    timestamp: "2026-10-23T10:00:00Z",
+    blocks,
+  })
+  const TASKS = ["aaaa1111", "bbbb2222"]
+  const CHECK = toolUse("p1", "mcp__codeg-mcp__get_delegation_status", {
+    task_ids: TASKS,
+  })
+  const DONE = toolResult(
+    "p1",
+    JSON.stringify({
+      tasks: TASKS.map((task_id) => ({
+        task_id,
+        status: "completed",
+        text: `Report ${task_id}`,
+      })),
+    })
+  )
+  const READ = toolUse("r1", "Read", { file_path: "/r/a.ts" })
+  const header = () =>
+    screen.getByRole("button", { name: /results of 2 tasks/ })
+  const member = (taskId: string) =>
+    screen.queryByText(`Waiting for task #${taskId} result`)
+  const footOf = () =>
+    document.querySelector<HTMLElement>(
+      '.activity-children > li[data-marker="working"], .activity-children > li[data-marker="foot"]'
+    )
+
+  it("lists its tasks while they are checked, then folds by itself once the reply moves past", () => {
+    const view = renderUi(
+      <Round parts={parts(live([CHECK]), true, ["p1"])} completed={false} />
+    )
+    expect(header()).toHaveAttribute("aria-expanded", "true")
+    expect(header()).toHaveTextContent("Waiting for results of 2 tasks")
+    expect(member("aaaa1111")).toBeTruthy()
+    expect(member("bbbb2222")).toBeTruthy()
+    expect(footOf()).toHaveAttribute("data-marker", "working")
+
+    view.rerender(
+      withProviders(
+        <Round
+          parts={parts(live([CHECK, DONE, READ]), true, ["r1"])}
+          completed={false}
+        />
+      )
+    )
+    expect(header()).toHaveAttribute("aria-expanded", "false")
+    expect(header()).toHaveTextContent("Waited for results of 2 tasks")
+    expect(within(rowOf(/results of 2 tasks/)).getByText("done")).toBeTruthy()
+    expect(member("aaaa1111")).toBeNull()
+  })
+
+  it("stays open while its checks are still out, the reply gone on past it", () => {
+    renderUi(
+      <Round
+        parts={parts(live([CHECK, READ]), true, ["p1", "r1"])}
+        completed={false}
+      />
+    )
+    expect(header()).toHaveAttribute("aria-expanded", "true")
+    expect(member("aaaa1111")).toBeTruthy()
+    // Nothing joins it now: its members end on the row that folds it.
+    expect(footOf()).toHaveAttribute("data-marker", "foot")
+  })
+
+  it("folded by hand while the checks run, stays folded with nothing under it, and still says how they ended", () => {
+    const view = renderUi(
+      <Round parts={parts(live([CHECK]), true, ["p1"])} completed={false} />
+    )
+    fireEvent.click(header())
+    expect(header()).toHaveAttribute("aria-expanded", "false")
+    expect(member("aaaa1111")).toBeNull()
+    expect(rowOf(/results of 2 tasks/)).toHaveAttribute(
+      "data-status",
+      "running"
+    )
+
+    view.rerender(
+      withProviders(
+        <Round parts={parts(live([CHECK, DONE]), true)} completed={false} />
+      )
+    )
+    expect(header()).toHaveAttribute("aria-expanded", "false")
+    expect(header()).toHaveTextContent("Waited for results of 2 tasks")
+    expect(rowOf(/results of 2 tasks/)).toHaveAttribute(
+      "data-status",
+      "succeeded"
+    )
+    expect(member("aaaa1111")).toBeNull()
+  })
+
+  it("stays open once the reader has opened it", () => {
+    const view = renderUi(
+      <Round parts={parts(live([CHECK]), true, ["p1"])} completed={false} />
+    )
+    // Folded, then opened again by hand.
+    fireEvent.click(header())
+    fireEvent.click(header())
+    view.rerender(
+      withProviders(<Round parts={parts(live([CHECK, DONE, READ]))} />)
+    )
+    expect(header()).toHaveAttribute("aria-expanded", "true")
+    expect(member("bbbb2222")).toBeTruthy()
+  })
+
+  it("goes with the turn when the turn folds, and comes back as it was", () => {
+    renderUi(
+      <Round parts={parts(live([CHECK]), true, ["p1"])} completed={false} />
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Working" }))
+    expect(
+      screen.queryByRole("button", { name: /results of 2 tasks/ })
+    ).toBeNull()
+    expect(member("aaaa1111")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Working" }))
+    expect(header()).toHaveAttribute("aria-expanded", "true")
+    expect(member("aaaa1111")).toBeTruthy()
   })
 })
 
@@ -1060,12 +1252,13 @@ describe("an exploration group in a reply being written", () => {
       '.activity-children > li[data-marker="working"], .activity-children > li[data-marker="foot"]'
     )
 
-  it("shows the read under way under its folded header while it is the reply's last row", () => {
+  it("draws nothing under its folded header while it is the reply's last row", () => {
     renderUi(<Round parts={parts(live(READS), true)} completed={false} />)
     expect(header()).toHaveAttribute("aria-expanded", "false")
-    expect(read("r2")).toHaveAttribute("data-status", "running")
+    expect(read("r2")).toBeNull()
     expect(read("r1")).toBeNull()
     fireEvent.click(header())
+    expect(read("r2")).toHaveAttribute("data-status", "running")
     expect(footOf()).toHaveAttribute("data-marker", "working")
   })
 
@@ -1500,64 +1693,48 @@ describe("a row's figure", () => {
   })
 })
 
-describe("Kimi MCP OAuth entry", () => {
+describe("an MCP server's sign-in link", () => {
   const url =
     "https://auth.example.test/authorize?state=a%2Bb&code_challenge=x_y&redirect_uri=http%3A%2F%2F127.0.0.1%3A43127%2Fcallback"
-  function oauthParts(phase = "waiting", done = false) {
-    return parts(
-      turn([
-        toolUse(
-          "oauth",
-          "mcp__notion__authenticate",
-          {},
-          {
-            "codeg.kimiMcpOAuth": {
-              toolName: "mcp__notion__authenticate",
-              server: "notion",
-              phase,
-              url: phase === "waiting" ? url : null,
-            },
-          }
-        ),
-        ...(done ? [toolResult("oauth", "cancelled", true)] : []),
-      ]),
-      !done,
-      done ? undefined : ["oauth"]
+  /** The call waiting on the sign-in, and the notice the agent raised under
+   *  it with the link (Kimi's MCP OAuth). */
+  function signInParts(): AdaptedContentPart[] {
+    const items: Item[] = [
+      {
+        id: "oauth",
+        turn_id: "t",
+        status: "in_progress",
+        type: "tool_call",
+        name: "mcp__notion__authenticate",
+        canonical: "mcp",
+        input: {},
+      },
+      {
+        id: "oauth-link",
+        turn_id: "t",
+        parent_id: "oauth",
+        status: "completed",
+        type: "notice",
+        severity: "info",
+        text: `Open this URL in your browser to authorize "notion": ${url}`,
+      },
+    ]
+    const [message] = adaptTimelineTurn(
+      { key: "t", turn: { turn_id: "t", attempt: 1 }, items, live: true },
+      { text: MOCKUP_ADAPTER_TEXT }
     )
+    return message?.content ?? []
   }
 
-  it("offers the full URL before completion and opens only on an explicit click", () => {
+  it("offers the full URL and opens it only on an explicit click", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null)
     try {
-      const view = renderUi(<Round parts={oauthParts()} completed={false} />)
-      const link = screen.getByRole("link", {
-        name: "Open authorization in system browser",
-      })
+      renderUi(<Round parts={signInParts()} completed={false} />)
+      const link = screen.getByRole("link", { name: url })
       expect(link).toHaveAttribute("href", url)
       expect(open).not.toHaveBeenCalled()
       fireEvent.click(link)
       expect(open).toHaveBeenCalledExactlyOnceWith(url, "_blank", "noreferrer")
-      view.rerender(
-        withProviders(
-          <Round parts={oauthParts("reconnecting")} completed={false} />
-        )
-      )
-      expect(
-        screen.queryByRole("link", {
-          name: "Open authorization in system browser",
-        })
-      ).not.toBeInTheDocument()
-      expect(screen.getByText(/Reconnecting notion/)).toBeInTheDocument()
-      expect(
-        screen.getByText(/verify access with a real MCP tool call/)
-      ).toBeInTheDocument()
-      expect(open).toHaveBeenCalledTimes(1)
-      view.rerender(
-        withProviders(<Round parts={oauthParts("waiting", true)} />)
-      )
-      expect(
-        screen.queryByText(/Waiting for notion authorization/)
-      ).not.toBeInTheDocument()
     } finally {
       open.mockRestore()
     }
@@ -1571,10 +1748,8 @@ describe("Kimi MCP OAuth entry", () => {
       .mockResolvedValueOnce()
     vi.stubGlobal("__TAURI_INTERNALS__", {})
     try {
-      renderUi(<Round parts={oauthParts()} completed={false} />)
-      const link = screen.getByRole("link", {
-        name: "Open authorization in system browser",
-      })
+      renderUi(<Round parts={signInParts()} completed={false} />)
+      const link = screen.getByRole("link", { name: url })
       expect(opener).not.toHaveBeenCalled()
       await act(async () => {
         fireEvent.click(link)
@@ -1592,9 +1767,6 @@ describe("Kimi MCP OAuth entry", () => {
       expect(
         screen.queryByText(/Could not open the browser/)
       ).not.toBeInTheDocument()
-      expect(
-        screen.getByText(/Waiting for notion authorization/)
-      ).toBeInTheDocument()
     } finally {
       opener.mockRestore()
       vi.unstubAllGlobals()
@@ -1615,10 +1787,6 @@ describe("Kimi MCP OAuth entry", () => {
         )}
       />
     )
-    expect(
-      screen.queryByRole("link", {
-        name: "Open authorization in system browser",
-      })
-    ).not.toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: url })).not.toBeInTheDocument()
   })
 })

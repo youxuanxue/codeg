@@ -109,7 +109,10 @@ pub async fn answer_reply(
 ) -> Option<RichMessage> {
     let parent = replied_message_id(cmd)?;
     let question = lookup(cmd.channel_id, parent).await?;
-    let Some(specs) = conn_mgr.pending_question_specs(&question.question_id).await else {
+    let Some(specs) = conn_mgr
+        .pending_question_specs(&question.connection_id, &question.question_id)
+        .await
+    else {
         return Some(RichMessage::info(i18n::question_reply_gone(lang)));
     };
     let answer = answer_from_reply(&specs, &cmd.command_text);
@@ -393,7 +396,9 @@ mod tests {
             9103, "om_x", "/status", true
         )));
         assert!(
-            mgr.pending_question_specs(&reg.question_id).await.is_some(),
+            mgr.pending_question_specs("conn-other", &reg.question_id)
+                .await
+                .is_some(),
             "still pending"
         );
     }

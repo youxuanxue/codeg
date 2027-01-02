@@ -38,6 +38,21 @@ const VIEWPORT_TOP_PROBE_PX = 4
 /** Slack (px) under which the viewport counts as scrolled to the end. */
 const VIEWPORT_END_SLACK_PX = 2
 
+/**
+ * Each row's column: `chat-row-w`, which sizes it against the transcript's
+ * whole width (the query container `MessageListView` puts on the thread), not
+ * the scrollport's content box. That box is narrower by the scrollbar space
+ * reserved on both sides, so `chat-content-w` here took the gutter off it a
+ * second time, and a narrow transcript left the text a wide blank strip on
+ * each side, inset further than the composer below it. A narrow conversation
+ * tab (a small window) also trims the row's own padding, so the text sits just
+ * inside the composer's edge instead of behind a wide margin; the scrollbar
+ * keeps the same look at every width. That is asked of `chat-shell`, which is
+ * there only with the window-edge gutter (see `CHAT_DOCK_PX`): a phone, a
+ * canvas card or a side panel has no gutter and keeps the full padding.
+ */
+const THREAD_ROW = "mx-auto chat-row-w px-4 @max-[40rem]/chat-shell:px-1"
+
 /** The loader row's place among the rows virtua draws (see `hasOlder`). */
 const LOAD_OLDER_ROW = Symbol("load-older-row")
 
@@ -140,7 +155,7 @@ interface VirtualizedMessageThreadProps<T> {
   gap?: number
   /** Vertical padding before the first / after the last item. @default 16 */
   padding?: number
-  /** Extra className on every item's inner wrapper (the `chat-content-w` div). */
+  /** Extra className on every item's inner wrapper (the `chat-row-w` div). */
   className?: string
   /** Extra className on the MessageThreadContent shell. */
   contentClassName?: string
@@ -258,6 +273,20 @@ function VirtualizedMessageThreadImpl<T>({
     },
     [stopScroll]
   )
+  const alignRow = useCallback<MessageScrollContextValue["alignRow"]>(
+    (index, covered) => {
+      const handle = virtualizerHandleRef.current
+      const port = scrollRef.current
+      if (!handle || !port) return true
+      const top = handle.getItemOffset(index + rowOffsetRef.current) - covered
+      const end = port.scrollHeight - port.clientHeight
+      const target = Math.max(0, Math.min(top, end))
+      if (Math.abs(port.scrollTop - target) <= 1) return true
+      port.scrollTop = target
+      return false
+    },
+    [scrollRef]
+  )
   // Up to a part of a row that is above the view — the header of a reply
   // folding from the foot of its steps — with a little room above it. Like
   // the jump above, it leaves the bottom and lets go of the lock first.
@@ -281,8 +310,8 @@ function VirtualizedMessageThreadImpl<T>({
     [scrollRef, stopScroll]
   )
   const scrollContextValue = useMemo<MessageScrollContextValue>(
-    () => ({ scrollToIndex, revealFromAbove }),
-    [scrollToIndex, revealFromAbove]
+    () => ({ scrollToIndex, alignRow, revealFromAbove }),
+    [scrollToIndex, alignRow, revealFromAbove]
   )
 
   // Mirror the (stable) scroll handle into the caller-owned ref so a sibling
@@ -542,9 +571,11 @@ function VirtualizedMessageThreadImpl<T>({
   // the same object references (avoids allocating per-item on each frame).
   const styles = useMemo(() => {
     const halfGap = gap / 2
+    // Below what lies over the upper edge: there the thread can't scroll.
+    const paddingTop = `calc(${padding}px + var(--thread-covered, 0px))`
     return {
-      only: { paddingTop: padding, paddingBottom: padding } as CSSProperties,
-      first: { paddingTop: padding, paddingBottom: halfGap } as CSSProperties,
+      only: { paddingTop, paddingBottom: padding } as CSSProperties,
+      first: { paddingTop, paddingBottom: halfGap } as CSSProperties,
       middle: { paddingTop: halfGap, paddingBottom: halfGap } as CSSProperties,
       last: { paddingTop: halfGap, paddingBottom: padding } as CSSProperties,
     }
@@ -571,12 +602,12 @@ function VirtualizedMessageThreadImpl<T>({
     if (row === LOAD_OLDER_ROW) {
       return (
         <div key="load-older-row" style={styles.first}>
-          <div className={cn("mx-auto chat-content-w px-4", className)}>
+          <div className={cn(THREAD_ROW, className)}>
             <button
               type="button"
               onClick={isLoadingOlder ? undefined : onLoadOlder}
               disabled={isLoadingOlder}
-              className="mx-auto flex items-center gap-2 rounded-full border border-border bg-muted/40 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted disabled:cursor-default disabled:hover:bg-muted/40"
+              className="mx-auto flex items-center gap-2 rounded-4xl border border-border bg-muted/40 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted disabled:cursor-default disabled:hover:bg-muted/40"
             >
               {isLoadingOlder ? (
                 <>
@@ -603,7 +634,7 @@ function VirtualizedMessageThreadImpl<T>({
         // (see `useTimelineWindow`).
         data-thread-row=""
       >
-        <div className={cn("mx-auto chat-content-w px-4", className)}>
+        <div className={cn(THREAD_ROW, className)}>
           {renderItem(row, itemIndex)}
         </div>
       </div>
@@ -640,7 +671,7 @@ function VirtualizedMessageThreadImpl<T>({
 }
 
 // Memoized so a cross-tab broadcast render of MessageListView with an
-// unchanged `items` reference (see getTimelineTurns memoization) skips the
+// unchanged `items` reference (see `selectTimelineView`'s stability) skips the
 // per-row React element creation entirely. The streaming tab's `items`
 // reference changes every flush, so it re-renders as before. `getItemKey` /
 // `renderItem` are stabilized by the caller; default shallow prop comparison

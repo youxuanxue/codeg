@@ -44,6 +44,8 @@ run_frontend() {
     pnpm lint .
     pnpm browser:agent:check
     pnpm browser:agent:types
+    pnpm relay:shell:check
+    pnpm relay:shell:types
     pnpm test
     pnpm build
   )

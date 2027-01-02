@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react"
 import { listAskConversations, listCheckConversations } from "@/lib/api"
+import { withStatus } from "@/lib/conversation-outcome"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import {
   CONVERSATION_CHANGED_EVENT,
@@ -63,6 +64,8 @@ export function applyAskConversationChange(
     if (index < 0) return rows
     return rows.filter((row) => row.id !== summary.id)
   }
+  // Asks and checks take no part in unread.
+  if (change.kind === "read") return rows
   const index = rows.findIndex((row) => row.id === change.id)
   if (index < 0) return rows
   if (change.kind === "deleted") {
@@ -70,7 +73,7 @@ export function applyAskConversationChange(
   }
   if (rows[index].status === change.status) return rows
   const next = rows.slice()
-  next[index] = { ...rows[index], status: change.status }
+  next[index] = withStatus(rows[index], change.status)
   return next
 }
 

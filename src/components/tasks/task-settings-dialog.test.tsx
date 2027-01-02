@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 import enMessages from "@/i18n/messages/en.json"
 import type { WorkTaskFolderSettings } from "@/lib/types"
 
@@ -10,6 +11,17 @@ const getOwnMock = vi.fn()
 const setMock = vi.fn().mockResolvedValue(undefined)
 const deleteMock = vi.fn().mockResolvedValue(undefined)
 const commandsMock = vi.fn()
+
+// The sources the pickers offer: the agents' own settings unless a test says.
+vi.mock("@/lib/api/sources", async (orig) => ({
+  ...(await orig<typeof import("@/lib/api/sources")>()),
+  listSources: vi.fn(),
+}))
+vi.mock("@/lib/platform", async (orig) => ({
+  ...(await orig<typeof import("@/lib/platform")>()),
+  subscribe: () => Promise.resolve(() => {}),
+  onTransportReconnect: () => null,
+}))
 
 vi.mock("@/lib/api", () => ({
   workTaskGet: vi.fn().mockRejectedValue(new Error("not in this test")),
@@ -23,7 +35,11 @@ vi.mock("@/lib/api", () => ({
 
 // The agent surface probes a live CLI; none of it is under test here.
 vi.mock("@/components/chat/agent-selector", () => ({
-  AgentSelector: () => <div data-testid="agent-selector" />,
+  AgentSelector: ({ onSelect }: { onSelect: (agent: string) => void }) => (
+    <button type="button" onClick={() => onSelect("codex")}>
+      pick codex
+    </button>
+  ),
 }))
 vi.mock("@/components/automations/agent-config-section", () => ({
   AgentConfigSection: () => <div data-testid="agent-config" />,
@@ -66,7 +82,21 @@ vi.mock("@/stores/app-workspace-store", () => {
   return { useAppWorkspaceStore: useStore }
 })
 
-import { TaskSettingsDialog } from "./task-settings-dialog"
+import {
+  testSource,
+  testSources,
+} from "@/components/agents/source-picker/test-fixtures"
+import { listSources } from "@/lib/api/sources"
+import { resetSourcesForTest } from "@/stores/sources-store"
+import { TaskSettingsDialog, TaskSettingsPage } from "./task-settings-dialog"
+
+const ONE = [testSources("claude_code", [testSource("claude_code")])]
+const TWO = [
+  testSources("claude_code", [
+    testSource("claude_code"),
+    testSource("claude_code@work", "Work"),
+  ]),
+]
 
 function settings(
   overrides?: Partial<WorkTaskFolderSettings>
@@ -134,6 +164,8 @@ beforeEach(() => {
   setMock.mockClear()
   deleteMock.mockClear()
   commandsMock.mockReset().mockResolvedValue([])
+  resetSourcesForTest()
+  vi.mocked(listSources).mockReset().mockResolvedValue(ONE)
 })
 
 describe("TaskSettingsDialog stage prompts", () => {
@@ -555,5 +587,98 @@ describe("TaskSettingsDialog autosave", () => {
         screen.getByRole("switch", { name: "Merge automatically" })
       ).toHaveAttribute("data-state", "unchecked")
     )
+  })
+})
+
+describe("TaskSettingsPage", () => {
+  it("is the dialog's body on a page: description, then a bar that saves and closes", async () => {
+    const onClose = vi.fn()
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <TaskSettingsPage folderId={null} onClose={onClose} />
+      </NextIntlClientProvider>
+    )
+    const save = await screen.findByRole("button", { name: "Save" })
+    await waitFor(() => expect(save).toBeEnabled())
+    // No dialog around it, and no title of its own: the page has one.
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(
+      screen.getByText(enMessages.Tasks.settingsScopeGlobalHint)
+    ).toBeInTheDocument()
+    await user.click(save)
+    await waitFor(() =>
+      expect(setMock).toHaveBeenCalledWith(0, expect.anything())
+    )
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+  })
+})
+
+describe("TaskSettingsDialog source", () => {
+  const source = () => screen.queryByRole("combobox", { name: "Connection" })
+  const savedAgent = async () => {
+    await waitFor(() => expect(setMock).toHaveBeenCalled())
+    const [, saved] = setMock.mock.calls[0] as [number, WorkTaskFolderSettings]
+    return saved.default_agent_type
+  }
+
+  it("offers none while the agent has one source", async () => {
+    renderDialog(1)
+    await loadSettings()
+    await waitFor(() => expect(listSources).toHaveBeenCalled())
+    expect(source()).toBeNull()
+  })
+
+  it("saves the source picked with the default agent", async () => {
+    vi.mocked(listSources).mockResolvedValue(TWO)
+    const user = userEvent.setup()
+    renderDialog(1)
+    await loadSettings()
+    await waitFor(() => expect(source()).toHaveTextContent("Automatic"))
+    await user.click(source()!)
+    await user.click(await screen.findByRole("option", { name: "Work" }))
+    expect(await savedAgent()).toBe("claude_code@work")
+  })
+
+  it("leaves another agent picked to its rules", async () => {
+    vi.mocked(listSources).mockResolvedValue(TWO)
+    getOwnMock.mockResolvedValue(
+      settings({ default_agent_type: "claude_code@work" })
+    )
+    const user = userEvent.setup()
+    renderDialog(1)
+    await loadSettings()
+    await waitFor(() => expect(source()).toHaveTextContent("Work"))
+    await user.click(screen.getByRole("button", { name: "pick codex" }))
+    expect(await savedAgent()).toBe("codex")
+  })
+
+  it("still shows a source removed since", async () => {
+    getOwnMock.mockResolvedValue(
+      settings({ default_agent_type: "claude_code@gone" })
+    )
+    renderDialog(1)
+    await loadSettings()
+    await waitFor(() => expect(source()).toHaveTextContent("gone"))
+  })
+
+  it("offers the same on the phone's page", async () => {
+    vi.mocked(listSources).mockResolvedValue(TWO)
+    getMock.mockResolvedValue(
+      settings({ default_agent_type: "claude_code@work" })
+    )
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <MobileUiProvider>
+          <TaskSettingsPage folderId={null} onClose={() => {}} />
+        </MobileUiProvider>
+      </NextIntlClientProvider>
+    )
+    const save = await screen.findByRole("button", { name: "Save" })
+    await waitFor(() => expect(save).toBeEnabled())
+    await waitFor(() => expect(source()).toHaveTextContent("Work"))
+    await user.click(save)
+    expect(await savedAgent()).toBe("claude_code@work")
   })
 })

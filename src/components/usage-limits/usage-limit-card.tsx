@@ -1,6 +1,6 @@
 "use client"
 
-import { Puzzle, RefreshCw, Wallet } from "lucide-react"
+import { Puzzle, Wallet } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useCallback } from "react"
 
@@ -10,7 +10,6 @@ import {
   useEnabledExtensions,
   useExtensionName,
 } from "@/components/extensions/use-extension-ui"
-import { Button } from "@/components/ui/button"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { useExtensionText } from "@/lib/extensions/text"
 import type {
@@ -40,6 +39,7 @@ import {
 } from "@/lib/usage-limits/format"
 import type { LimitsReadout } from "@/lib/usage-limits/view-prefs"
 import { cn } from "@/lib/utils"
+import { UsageReportRefreshButton } from "./usage-refresh"
 
 const SOURCE_AGENT: Partial<Record<UsageSource, AgentType>> = {
   claude: "claude_code",
@@ -51,6 +51,13 @@ const SOURCE_AGENT: Partial<Record<UsageSource, AgentType>> = {
   gemini: "gemini",
   opencode: "open_code",
   pi: "pi",
+}
+
+/** The agent of a provider's own, whose mark is the provider's. */
+const PROVIDER_MARK: Partial<Record<UsageSource, AgentType>> = {
+  deep_seek: "deepseek",
+  zhipu: "zcode",
+  mini_max: "minimax_code",
 }
 
 const SOURCE_NAME: Record<UsageSource, string> = {
@@ -145,9 +152,9 @@ export function useReportTitle(): (report: UsageReport) => string {
   )
 }
 
-/** A report's icon: its agent's; an extension's source's own (a puzzle
- *  piece when it has none or the store does not list it); else a wallet,
- *  for a provider. */
+/** A report's icon: its agent's; a provider's mark, or a wallet for one
+ *  without; an extension's source's own (a puzzle piece when it has none or
+ *  the store does not list it). */
 export function UsageReportIcon({
   report,
   className,
@@ -159,6 +166,15 @@ export function UsageReportIcon({
   const agent = reportIconAgent(report)
   if (agent) {
     return <AgentIcon agentType={agent} className={cn("shrink-0", className)} />
+  }
+  const mark = PROVIDER_MARK[report.source]
+  if (mark) {
+    return (
+      // The mark says the agent's name when pointed at or read out.
+      <span aria-hidden="true" className="pointer-events-none contents">
+        <AgentIcon agentType={mark} className={cn("shrink-0", className)} />
+      </span>
+    )
   }
   const muted = cn("shrink-0 text-muted-foreground", className)
   if (report.source === "extension") {
@@ -257,7 +273,7 @@ export function WindowBar({
         </span>
       </div>
       <div
-        className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted"
+        className="mt-1.5 h-1.5 overflow-hidden rounded-4xl bg-muted"
         role="progressbar"
         aria-valuemin={0}
         aria-valuemax={100}
@@ -266,7 +282,7 @@ export function WindowBar({
       >
         <div
           className={cn(
-            "h-full rounded-full transition-[width]",
+            "h-full rounded-4xl transition-[width]",
             TONE_BAR[tone]
           )}
           style={{ width: `${pct}%` }}
@@ -466,11 +482,13 @@ export function UsageLimitCard({
   report,
   readout,
   now,
+  pending = false,
   onRefresh,
 }: {
   report: UsageReport
   readout: LimitsReadout
   now: number
+  pending?: boolean
   onRefresh: (id: string) => void
 }) {
   const t = useTranslations("UsageLimits")
@@ -493,6 +511,7 @@ export function UsageLimitCard({
   const checkedAt = report.live_at ?? report.succeeded_at ?? report.checked_at
   const windows = figures ? orderWindows(figures.windows) : []
   const extra = figures?.balances.find((b) => b.id === "extra_usage")
+  const busy = report.fetching || pending
 
   let note: { text: string; tone: "amber" | "gray" } | null = null
   if (report.state.kind === "unavailable") {
@@ -511,7 +530,7 @@ export function UsageLimitCard({
     }
   } else if (report.state.kind === "not_fetched") {
     note = {
-      text: report.fetching
+      text: busy
         ? t("fetching")
         : report.refresh === "manual"
           ? t("notFetchedManual")
@@ -529,7 +548,9 @@ export function UsageLimitCard({
         <span className="flex size-9 shrink-0 items-center justify-center">
           <UsageReportIcon
             report={report}
-            className={iconAgent ? "size-7" : "size-6"}
+            className={
+              iconAgent || PROVIDER_MARK[report.source] ? "size-7" : "size-6"
+            }
           />
         </span>
         <div className="min-w-0 flex-1">
@@ -573,27 +594,11 @@ export function UsageLimitCard({
               {timeAgo(checkedAt, now, locale)}
             </span>
           ) : null}
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            className="size-7 text-muted-foreground"
-            disabled={report.fetching}
-            onClick={() => onRefresh(report.id)}
-            title={
-              report.refresh === "manual" ? t("refreshManual") : t("refresh")
-            }
-            aria-label={
-              report.refresh === "manual" ? t("refreshManual") : t("refresh")
-            }
-          >
-            <span
-              aria-hidden="true"
-              className={cn("inline-flex", report.fetching && "animate-spin")}
-            >
-              <RefreshCw className="size-3.5" />
-            </span>
-          </Button>
+          <UsageReportRefreshButton
+            report={report}
+            onRefresh={onRefresh}
+            pending={pending}
+          />
         </div>
       </header>
 
@@ -669,7 +674,7 @@ function Badge({
   return (
     <span
       className={cn(
-        "inline-flex h-4.5 items-center gap-1 rounded-full bg-muted px-1.5 text-[0.6875rem] font-medium text-muted-foreground",
+        "inline-flex h-4.5 items-center gap-1 rounded-4xl bg-muted px-1.5 text-[0.6875rem] font-medium text-muted-foreground",
         className
       )}
     >

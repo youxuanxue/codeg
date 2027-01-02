@@ -37,6 +37,7 @@ import type {
 import { getAgentLabel } from "@/lib/custom-agents"
 import { cn } from "@/lib/utils"
 import { requestTasksFocus } from "@/lib/workbench-focus"
+import { useStopPhase } from "@/stores/conversation-stops-store"
 import { useBotLive } from "@/stores/personal-agent-roster-store"
 import {
   usePersonalAgentUi,
@@ -126,7 +127,7 @@ export function StateChip({
   return (
     <span
       className={cn(
-        "inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-2 text-[0.6875rem] font-medium whitespace-nowrap",
+        "inline-flex h-5 shrink-0 items-center gap-1 rounded-4xl px-2 text-[0.6875rem] font-medium whitespace-nowrap",
         dispatchTone(state),
         className
       )}
@@ -192,15 +193,28 @@ export function useBotLook(botId: number | null): BotLook {
   return viewOf(live, now).look
 }
 
+/** What a reply that can't go on waits for — a usage limit to reset, or the
+ *  owner to choose how it goes on; `null` while nothing stops it. */
+export function useStopWord(): string | null {
+  const t = useTranslations("PersonalAgent.statusWord")
+  const tTasks = useTranslations("Tasks")
+  const { snapshot } = usePersonalAgent()
+  const phase = useStopPhase(snapshot?.status.segment?.conversation_id ?? null)
+  if (phase === "waiting") return tTasks("limitWaitNoteUntimed")
+  return phase === "asking" ? t("waiting") : null
+}
+
 /** What the agent is doing, in a word: the page's title, the panel's
  *  numbers. */
 export function useStatusWord(): string | null {
   const t = useTranslations("PersonalAgent.statusWord")
   const { snapshot, needsOwner } = usePersonalAgent()
+  const stopped = useStopWord()
   if (!snapshot?.agent) return null
   const status = snapshot.status
   if (status.engine !== "here") return t("elsewhere")
   if (needsOwner) return t("waiting")
+  if (stopped) return stopped
   if (status.turn?.flush) return t("noting")
   if (status.turn?.kind === "compaction") return t("compacting")
   if (status.turn) return t("replying")

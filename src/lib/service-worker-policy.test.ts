@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs"
 import path from "node:path"
 import { describe, expect, it, vi, type Mock } from "vitest"
 
+import { DESKTOP_UI_PATH, MOBILE_UI_PATH } from "@/lib/mobile-ui"
+
 /**
  * Behavior of public/sw.js itself, run against an in-memory Cache Storage
  * and a scripted network. The worker ships as a plain script outside the
@@ -25,7 +27,7 @@ const ROOT_PAGE_SOURCE = readFileSync(
 )
 
 const ORIGIN = "https://codeg.example"
-const BOOT_DOCUMENTS = ["/index.html", "/workspace", "/login"]
+const BOOT_DOCUMENTS = ["/index.html", "/workspace", "/mobile", "/login"]
 
 interface FakeRequest {
   method: string
@@ -141,6 +143,8 @@ interface Worker {
   fetch: ReturnType<typeof vi.fn<Network>>
   skipWaiting: Mock
   claim: Mock
+  matchAll: Mock
+  openWindow: Mock
   handlers: Map<string, (event: unknown) => void>
 }
 
@@ -156,13 +160,15 @@ function loadWorker(
   const handlers = new Map<string, (event: unknown) => void>()
   const skipWaiting = vi.fn(async () => {})
   const claim = vi.fn(async () => {})
+  const matchAll = vi.fn(async (): Promise<unknown[]> => [])
+  const openWindow = vi.fn(async () => null)
   const self = {
     location: new URL(scriptUrl),
     addEventListener: (type: string, handler: (event: unknown) => void) => {
       handlers.set(type, handler)
     },
     skipWaiting,
-    clients: { claim },
+    clients: { claim, matchAll, openWindow },
     registration: {
       active: activeScriptUrl ? { scriptURL: activeScriptUrl } : null,
     },
@@ -171,7 +177,15 @@ function loadWorker(
   const storage = sharedStorage ?? new FakeCacheStorage(scriptUrl)
   const fetch = vi.fn<Network>(network)
   new Function("self", "caches", "fetch", SW_SOURCE)(self, storage, fetch)
-  const worker: Worker = { storage, fetch, skipWaiting, claim, handlers }
+  const worker: Worker = {
+    storage,
+    fetch,
+    skipWaiting,
+    claim,
+    matchAll,
+    openWindow,
+    handlers,
+  }
   return worker
 }
 
@@ -321,14 +335,19 @@ describe("install", () => {
   it("covers every route src/app/page.tsx can redirect to", async () => {
     // The root shell is the fallback for routes without a document of their
     // own. If it redirects somewhere unseeded, an offline reload loops.
+    // Literal targets (the login page), and `homeRoute()` — one of the two
+    // UIs, the phone's or the desktop's, by device.
     const targets = new Set(
       [
         ...ROOT_PAGE_SOURCE.matchAll(
-          /router\.replace\(\s*["'`]([^"'`?]+)["'`?]/g
+          /(?:router|location)\.replace\(\s*["'`]([^"'`?]+)["'`?]/g
         ),
       ].map((m) => m[1])
     )
     expect(targets.size).toBeGreaterThan(0)
+    expect(ROOT_PAGE_SOURCE).toContain("homeRoute()")
+    targets.add(DESKTOP_UI_PATH)
+    targets.add(MOBILE_UI_PATH)
     const worker = loadWorker(bootNetwork)
     await install(worker)
     const seeded = worker.storage.paths(SHELL)
@@ -908,5 +927,73 @@ describe("cache-first assets", () => {
     expect(await bodyOf(response)).toBe("live")
     await settled()
     expect(worker.storage.paths(ASSETS)).toEqual([])
+  })
+})
+
+describe("notificationclick", () => {
+  async function click(worker: Worker, data: unknown = null) {
+    const { event, done } = extendableEvent()
+    const close = vi.fn()
+    worker.handlers.get("notificationclick")!({
+      ...event,
+      notification: { close, data },
+    })
+    await done()
+    return { close }
+  }
+
+  it("closes the notification and focuses the window used last", async () => {
+    const worker = loadWorker(offline)
+    const recent = { focus: vi.fn(async () => {}), postMessage: vi.fn() }
+    const other = { focus: vi.fn(async () => {}) }
+    worker.matchAll.mockResolvedValue([recent, other])
+
+    const { close } = await click(worker)
+
+    expect(close).toHaveBeenCalled()
+    // A page loaded before the worker took over is not controlled by it.
+    expect(worker.matchAll).toHaveBeenCalledWith({
+      type: "window",
+      includeUncontrolled: true,
+    })
+    expect(recent.focus).toHaveBeenCalledOnce()
+    expect(other.focus).not.toHaveBeenCalled()
+    expect(recent.postMessage).not.toHaveBeenCalled()
+    expect(worker.openWindow).not.toHaveBeenCalled()
+  })
+
+  it("gives the notification's message to the window, not a frame in it", async () => {
+    const worker = loadWorker(offline)
+    const preview = { frameType: "nested", focus: vi.fn(async () => {}) }
+    const app = {
+      frameType: "top-level",
+      focus: vi.fn(async () => {}),
+      postMessage: vi.fn(),
+    }
+    worker.matchAll.mockResolvedValue([preview, app])
+
+    await click(worker, { message: { type: "follow" }, url: "/?x=1" })
+
+    expect(preview.focus).not.toHaveBeenCalled()
+    expect(app.focus).toHaveBeenCalledOnce()
+    expect(app.postMessage).toHaveBeenCalledExactlyOnceWith({ type: "follow" })
+    expect(worker.openWindow).not.toHaveBeenCalled()
+  })
+
+  it("opens the notification's address when no window is left", async () => {
+    const worker = loadWorker(offline)
+
+    await click(worker, { message: { type: "follow" }, url: "/?x=1" })
+
+    expect(worker.openWindow).toHaveBeenCalledExactlyOnceWith("/?x=1")
+  })
+
+  it("opens the app when no window is left", async () => {
+    const worker = loadWorker(offline)
+
+    const { close } = await click(worker)
+
+    expect(close).toHaveBeenCalled()
+    expect(worker.openWindow).toHaveBeenCalledExactlyOnceWith("/")
   })
 })

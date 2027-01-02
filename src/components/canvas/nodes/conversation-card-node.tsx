@@ -6,6 +6,7 @@ import { Bot, Folder, GitBranch, Trash2, Unlink } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { AgentIcon } from "@/components/agent-icon"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
+import { conversationOutcome } from "@/lib/conversation-outcome"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import type { ConversationStatus } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -124,6 +125,7 @@ export const ConversationCardNode = memo(function ConversationCardNode({
           />
           <ConversationStatusDot
             status={status}
+            stopped={conversationOutcome(conversation) === "stopped"}
             size="sm"
             className={cn(running && "motion-safe:animate-pulse")}
           />
@@ -147,7 +149,7 @@ export const ConversationCardNode = memo(function ConversationCardNode({
               // the same line box or their baselines disagree by the difference.
               // It used to say `leading-none py-px` to keep from setting the
               // row's height — the row states its own height now, so it can't.
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-primary/10 px-1.5 font-mono text-[10px] font-medium text-primary"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-4xl bg-primary/10 px-1.5 font-mono text-[10px] font-medium text-primary"
               title={t("childCount", {
                 count: conversation.child_count,
               })}

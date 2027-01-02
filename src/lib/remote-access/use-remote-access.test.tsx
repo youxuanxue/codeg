@@ -41,6 +41,7 @@ vi.mock("@/lib/transport", () => ({
 }))
 vi.mock("@/lib/relay/embedded", () => ({
   isRelayEmbedded: () => runtime.embedded,
+  isReachedThroughRelay: () => runtime.embedded,
 }))
 
 import {
@@ -67,6 +68,7 @@ function relayStatus(overrides: Partial<RelayStatus> = {}): RelayStatus {
     srn: { signedIn: true, needsScope: false, displayName: "me" },
     links: [],
     maxOwnRelays: 5,
+    useProxy: true,
     clockSkewSecs: null,
     onlineDevices: 0,
     pairing: null,
@@ -85,6 +87,7 @@ function approval(
     userAgent: "Mozilla/5.0 (iPhone)",
     relayId: "srn",
     relayName: "SpaceRing",
+    source: "pair",
     sas: "482913",
     expiresAt: Date.now() + 60_000,
     noCapacity: false,

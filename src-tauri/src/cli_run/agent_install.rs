@@ -195,7 +195,9 @@ async fn perform(
     let task_id = format!("cli-install-{}", uuid::Uuid::new_v4());
     let meta = registry::get_agent_meta(agent);
     let installed = match meta.distribution {
-        AgentDistribution::Npx { .. } | AgentDistribution::Uvx { .. } => {
+        AgentDistribution::Npx { .. }
+        | AgentDistribution::Uvx { .. }
+        | AgentDistribution::Native { .. } => {
             if matches!(meta.distribution, AgentDistribution::Uvx { .. }) {
                 acp::acp_install_uv_tool_core(task_id.clone(), emitter)
                     .await
@@ -215,19 +217,9 @@ async fn perform(
             )
             .await
             .map_err(failed)?;
-            if agent == AgentType::Pi {
-                // pi-acp drives the `pi` program, which is a package of its own.
-                acp::acp_install_pi_binary_core(task_id.clone(), emitter)
-                    .await
-                    .map_err(failed)?;
-            }
             Some(installed)
         }
         AgentDistribution::Binary { .. } => {
-            if version.is_some() {
-                // A cached build of another version would win at launch.
-                acp::acp_clear_binary_cache(agent).await.map_err(failed)?;
-            }
             acp::acp_download_agent_binary_core(agent, version, task_id.clone(), emitter)
                 .await
                 .map_err(failed)?;
@@ -258,12 +250,13 @@ mod tests {
     #[test]
     fn only_an_agent_codeg_installs_is_taken() {
         assert_eq!(installable("claude_code").unwrap(), AgentType::ClaudeCode);
-        // A release archive managed by Codeg remains installable from the CLI.
-        assert_eq!(installable("cursor").unwrap(), AgentType::Cursor);
+        // Antigravity's CLI is a plain executable per release target, so codeg
+        // downloads it like any other managed agent — the CLI can install it
+        // too, which is what a fresh CI runner needs.
+        assert_eq!(installable("antigravity").unwrap(), AgentType::Antigravity);
         for (slug, code) in [
             ("claud", "unknown_agent"),
             ("custom:not-registered", "unknown_agent"),
-            ("antigravity", "not_installable"), // uses the host's agy installer
             ("kiro", "not_installable"),
             ("trae", "not_installable"),
             ("minimax_code", "not_installable"),

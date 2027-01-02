@@ -8,6 +8,7 @@ import enMessages from "@/i18n/messages/en.json"
 import type {
   ConnectErrorInfo,
   ConnectionState,
+  ConnectPendingInfo,
 } from "@/contexts/acp-connections-context"
 
 const fake = vi.hoisted(() => {
@@ -18,6 +19,8 @@ const fake = vi.hoisted(() => {
     conn: undefined as ConnectionState | undefined,
     /** Why the last connect failed (the store's side table). */
     connectError: undefined as ConnectErrorInfo | undefined,
+    /** The connect in flight (the store's side table). */
+    connectPending: undefined as ConnectPendingInfo | undefined,
     reconnectInfo: null as {
       agentType: string
       workingDir: string | null
@@ -35,7 +38,7 @@ const fake = vi.hoisted(() => {
     // `getConnection` must return a stable reference for useSyncExternalStore.
     store: {
       getConnection: () => state.conn,
-      getConnectPending: () => undefined,
+      getConnectPending: () => state.connectPending,
       getConnectError: () => state.connectError,
       getActiveKey: () => null,
       subscribeKey: (_key: string, cb: () => void) => {
@@ -59,13 +62,31 @@ vi.mock("@/contexts/acp-connections-context", () => ({
   useAcpActions: () => fake.actions,
 }))
 
+// What matters here is which conversation the report is asked about.
+vi.mock("@/components/settings/agent-diagnostics-dialog", () => ({
+  AgentDiagnosticsDialog: ({
+    open,
+    agentType,
+    connectionId,
+  }: {
+    open: boolean
+    agentType?: string
+    connectionId?: string
+  }) =>
+    open ? (
+      <div role="dialog">{`${agentType} on ${connectionId ?? "nothing"}`}</div>
+    ) : null,
+}))
+
 import { ComposerConnectionStatus } from "./composer-connection-status"
 
 const copy = enMessages.Folder.statusBar.connection
+const diagnose = enMessages.DiagnosticsSettings.button
 
 /** A live, idle owner connection — only the fields this component reads. */
 function connected(over: Partial<ConnectionState> = {}): ConnectionState {
   return {
+    connectionId: "conn-1",
     agentType: "claude_code",
     workingDir: "/Users/dev/repo",
     sessionId: "sess-abc-123",
@@ -76,7 +97,8 @@ function connected(over: Partial<ConnectionState> = {}): ConnectionState {
     backgroundTasks: [],
     asyncTasks: [],
     remoteControl: null,
-    delegatedChildren: [],
+    agentsAtWork: [],
+    agentsMail: false,
     ...over,
   } as unknown as ConnectionState
 }
@@ -110,6 +132,7 @@ describe("ComposerConnectionStatus", () => {
     vi.clearAllMocks()
     fake.state.conn = connected()
     fake.state.connectError = undefined
+    fake.state.connectPending = undefined
     fake.state.reconnectInfo = {
       agentType: "claude_code",
       workingDir: "/Users/dev/repo",
@@ -128,8 +151,8 @@ describe("ComposerConnectionStatus", () => {
     // Present on every real entry, so a change to them is a change of value.
     const base = connected({
       status: "prompting",
-      liveMessage: null,
       lastAppliedSeq: 0,
+      hasPrompted: false,
     } as never)
     fake.state.conn = base
     render(
@@ -145,8 +168,8 @@ describe("ComposerConnectionStatus", () => {
         fake.state.conn = conn
         for (const cb of fake.state.listeners) cb()
       })
-    emit({ ...base, liveMessage: { id: "m", content: [] } } as never)
-    emit({ ...base, lastAppliedSeq: 42 } as never)
+    emit({ ...base, lastAppliedSeq: 41 } as never)
+    emit({ ...base, lastAppliedSeq: 42, hasPrompted: true } as never)
     expect(draws).toBe(settled)
 
     // What it shows still reaches it.
@@ -276,6 +299,18 @@ describe("ComposerConnectionStatus", () => {
     expect(fake.state.reconnectedKeys).toEqual(["tab-1"])
   })
 
+  it("reads as connecting while a dropped connection is being replaced", () => {
+    fake.state.conn = connected({ status: "disconnected" })
+    fake.state.connectPending = {
+      agentType: "claude_code",
+      workingDir: "/Users/dev/repo",
+    }
+    renderStatus()
+    expect(
+      screen.getByRole("button", { name: new RegExp(copy.connecting, "i") })
+    ).toBeInTheDocument()
+  })
+
   it("lets a live entry's own state win over a stale connect failure", () => {
     fake.state.connectError = {
       agentType: "codex",
@@ -355,6 +390,37 @@ describe("ComposerConnectionStatus", () => {
 
     expect(await screen.findByText(copy.viewerNote)).toBeInTheDocument()
     expect(screen.queryByText(copy.reconnectInterrupts)).not.toBeInTheDocument()
+  })
+
+  it("opens the report on this conversation, and keeps it there", async () => {
+    renderStatus()
+    await openPopover()
+    await userEvent.click(await screen.findByRole("button", { name: diagnose }))
+
+    const report = await screen.findByText("claude_code on conn-1")
+    expect(screen.queryByText(copy.workingDir)).not.toBeInTheDocument()
+
+    // A reconnect doesn't swap what the report is about.
+    act(() => {
+      fake.state.conn = connected({ connectionId: "conn-2" })
+      for (const cb of fake.state.listeners) cb()
+    })
+    expect(report).toHaveTextContent("claude_code on conn-1")
+  })
+
+  it("offers the report where no connection came up", async () => {
+    fake.state.conn = undefined
+    fake.state.connectError = {
+      agentType: "codex",
+      title: "Codex connection failed",
+      detail: null,
+      opensAgentSettings: false,
+    }
+    renderStatus()
+    await openPopover()
+    await userEvent.click(await screen.findByRole("button", { name: diagnose }))
+
+    expect(await screen.findByText("codex on nothing")).toBeInTheDocument()
   })
 
   it("shows progress and blocks a double-click while reconnecting", async () => {

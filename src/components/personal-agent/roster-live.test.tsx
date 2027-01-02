@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import type { BotLive, RosterEntry, TimelineRow } from "@/lib/types"
+import { resetConversationStopsForTest } from "@/stores/conversation-stops-store"
 import {
   __resetRosterForTests,
   ELSEWHERE_POLL_MS,
@@ -31,6 +32,12 @@ const api = vi.hoisted(() => ({
   personalAgentSave: vi.fn(async () => ({})),
 }))
 vi.mock("@/lib/api", () => api)
+const stops = vi.hoisted(() => ({ list: vi.fn() }))
+vi.mock("@/lib/api/conversation-stop", () => ({
+  getConversationStop: async () => null,
+  listConversationStops: stops.list,
+  answerStop: async () => [],
+}))
 const events = vi.hoisted(() => ({
   handlers: new Map<string, (p: unknown) => void>(),
 }))
@@ -69,6 +76,7 @@ import {
 } from "./roster-filter"
 import { PageScopeContext, type PageScope } from "./shared"
 import { END_LINGER_MS, StatusLine, VAGUE_DELAY_MS } from "./status-line"
+import { decorPartOf } from "@/lib/theme-decor/test-parts"
 
 /** The sidebar's roster with the upkeep the page keeps for it. */
 function RosterWithUpkeep() {
@@ -558,7 +566,7 @@ describe("the roster", () => {
     expect(nav.querySelector(".size-24")).toBeNull()
     const primary = nav.querySelector<HTMLElement>("[data-pa-roster-bot='1']")!
     const row = nav.querySelector<HTMLElement>("[data-pa-roster-bot='2']")!
-    for (const cls of ["w-full", "gap-2.5", "px-2", "py-1.5", "rounded-full"]) {
+    for (const cls of ["w-full", "gap-2.5", "px-2", "py-1.5", "rounded-4xl"]) {
       expect(primary.className).toContain(cls)
       expect(row.className).toContain(cls)
     }
@@ -581,6 +589,46 @@ describe("the roster", () => {
     // No [+ new] at a foot: the section's head has it.
     expect(nav.querySelector("[data-pa-roster-foot]")).toBeNull()
     expect(document.querySelector("[data-pa-roster-add]")).toBeNull()
+  })
+
+  it("as a page, puts the primary on top, large, with a capsule to talk to it — nothing marked chosen, each opening its own", async () => {
+    usePersonalAgentUi.setState({ viewBot: null })
+    api.personalAgentBots.mockResolvedValue([
+      entry(1, "Nova", { last_line: { text: "All set.", at: iso(-5000) } }),
+      entry(2, "Dev"),
+    ])
+    const onPick = vi.fn()
+    wrap(
+      <PersonalAgentRoster
+        variant="page"
+        readOnly={false}
+        active={false}
+        onPick={onPick}
+      />
+    )
+    await screen.findByText("Dev")
+    const page = document.querySelector<HTMLElement>("[data-pa-roster-page]")!
+    const hero = page.querySelector<HTMLElement>("[data-pa-roster-hero]")!
+    expect(hero.textContent).toContain("Nova")
+    expect(hero.querySelector("[data-pa-roster-line]")?.textContent).toBe(
+      "All set."
+    )
+    // The rest are rows, none of them marked chosen.
+    const dev = page.querySelector<HTMLElement>("[data-pa-roster-bot='2']")!
+    expect(dev.getAttribute("aria-current")).toBeNull()
+    // No dragging, no hover cards, no foot.
+    expect(page.querySelector("[data-pa-roster-foot]")).toBeNull()
+    // No capsule to talk to it: its face opens its conversation.
+    expect(hero.querySelector("[data-pa-roster-ask]")).toBeNull()
+    fireEvent.click(
+      hero.querySelector<HTMLElement>("[data-pa-roster-primary]")!
+    )
+    expect(onPick).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: 1, kind: "primary" })
+    )
+    fireEvent.click(dev)
+    expect(usePersonalAgentUi.getState().viewBot).toBe(2)
+    expect(onPick).toHaveBeenLastCalledWith(expect.objectContaining({ id: 2 }))
   })
 
   it("before the primary is set up, has the row that sets it up first, the others waiting for it", async () => {
@@ -635,10 +683,17 @@ describe("the roster", () => {
       entry(3, "Ops"),
     ])
     // The page keeps the roster's upkeep, drawn or not.
-    wrap(<RosterWithUpkeep />)
+    wrap(
+      <div className="sidebar-island">
+        <RosterWithUpkeep />
+      </div>
+    )
     await screen.findByText("Dev")
+    expect(decorPartOf(screen.getByText("Dev"), "row")).toBeNull()
     fireEvent.click(screen.getByText("Dev"))
     expect(usePersonalAgentUi.getState().viewBot).toBe(2)
+    // The open one is a chosen row of the sidebar to a theme.
+    expect(decorPartOf(screen.getByText("Dev"), "row")).not.toBeNull()
     await waitFor(() =>
       expect(api.personalAgentRosterAct).toHaveBeenCalledWith(2, {
         act: "mark_read",
@@ -1114,7 +1169,7 @@ describe("the status line", () => {
     vi.useRealTimers()
     // One round pill, no chevron, the stop button inside it.
     const pill = document.querySelector("[data-pa-status-pill]")!
-    expect(pill.className).toContain("rounded-full")
+    expect(pill.className).toContain("rounded-4xl")
     expect(pill.querySelector("svg[class*='chevron']")).toBeNull()
     const stop = screen.getByRole("button", { name: "Stop the reply" })
     expect(pill.contains(stop)).toBe(true)
@@ -1168,6 +1223,33 @@ describe("the status line", () => {
       { timeout: VAGUE_DELAY_MS + 1000 }
     )
     expect(line.querySelector("[data-pa-status-dots]")).toBeNull()
+  })
+
+  it.each([
+    ["waiting", "Waiting for the usage limit to reset"],
+    ["asking", "Waiting for you"],
+  ])("says what a stopped reply waits for (%s)", async (phase, said) => {
+    api.personalAgentBots.mockResolvedValue([entry(1, "Nova", busy("edit"))])
+    resetConversationStopsForTest()
+    stops.list.mockResolvedValue([{ conversation_id: 42, phase }])
+    pa.snapshot = {
+      agent: {
+        id: 1,
+        name: "Nova",
+        avatar: { kind: "face", shape: "ring", color: "black" },
+      },
+      status: {
+        engine: "here",
+        connected: true,
+        segment: { conversation_id: 42 },
+        turn: { batch_id: 5, kind: "delivery" },
+      },
+    }
+    wrap(<StatusLine botId={1} name="Nova" />)
+    const text = await screen.findByText(said)
+    // Nothing moves, and it can still be stopped.
+    expect(text.className).not.toContain("activity-shimmer")
+    expect(screen.getByRole("button", { name: "Stop the reply" })).toBeTruthy()
   })
 
   it("folds away when its state went stale, whatever an old snapshot says", async () => {

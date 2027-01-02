@@ -18,7 +18,8 @@
  * workspaces are a submenu of their own beside it (the desktop's only), the
  * local workspace is one row (in a remote workspace window only: it is about
  * which window, not which project), and the two window-level extras (a
- * browser tab, the desktop pet) are rows of their own after them. Search and
+ * browser tab, the desktop pet) are rows of their own after them. "Welcome
+ * and setup" is the last: the way back to the first-run page. Search and
  * the per-folder session actions (manage / import) are the deliberate omissions —
  * search has a permanent button in the window's top-left chrome, and the
  * session actions are folder-scoped, so they live where a folder is: "Manage
@@ -53,6 +54,7 @@ import {
   PawPrint,
   Rocket,
   Settings,
+  Sparkles,
   Zap,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
@@ -74,6 +76,7 @@ import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
 import { useRemoteWorkspaceConnections } from "@/hooks/use-remote-workspace-connections"
 import { openProjectBootWindow } from "@/lib/api"
+import { openWelcomePage } from "@/lib/api/onboarding"
 import { toErrorMessage } from "@/lib/app-error"
 import { BLANK_PAGE_URL } from "@/lib/browser/browser-url"
 import { useBrowserCapabilities } from "@/lib/browser/use-browser-capabilities"
@@ -88,7 +91,7 @@ import { WorkspaceFolderDialog } from "./workspace-folder-dialog"
 /** A count at a row's end: the sidebar's chip, in the tint of what it
  *  counts. */
 const COUNT_CLASS =
-  "inline-flex h-[0.9375rem] min-w-[0.9375rem] shrink-0 items-center justify-center rounded-full px-1 font-mono text-[0.625rem] leading-none font-medium"
+  "inline-flex h-[0.9375rem] min-w-[0.9375rem] shrink-0 items-center justify-center rounded-4xl px-1 font-mono text-[0.625rem] leading-none font-medium"
 
 export function useQuickActions() {
   const tRemote = useTranslations("RemoteWorkspace")
@@ -155,6 +158,12 @@ export function useQuickActions() {
     })
   }, [tPet])
 
+  const handleWelcome = useCallback(() => {
+    openWelcomePage({ section: "welcome" }).catch((err) =>
+      toast.error(toErrorMessage(err))
+    )
+  }, [])
+
   return {
     unseenFailures,
     attentionCount,
@@ -171,6 +180,7 @@ export function useQuickActions() {
     handleOpenLocal,
     handleOpenBrowser,
     handleShowPet,
+    handleWelcome,
     folderDialogOpen,
     setFolderDialogOpen,
     cloneOpen,
@@ -205,6 +215,7 @@ export function QuickActionsItems({ actions }: { actions: QuickActions }) {
     handleOpenLocal,
     handleOpenBrowser,
     handleShowPet,
+    handleWelcome,
     setFolderDialogOpen,
     setCloneOpen,
     setRemoteManageOpen,
@@ -372,6 +383,11 @@ export function QuickActionsItems({ actions }: { actions: QuickActions }) {
           onSelect={handleShowPet}
         />
       )}
+      <MenuRow
+        icon={<Sparkles />}
+        label={t("welcome")}
+        onSelect={handleWelcome}
+      />
     </>
   )
 }

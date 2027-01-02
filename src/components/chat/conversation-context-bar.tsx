@@ -32,7 +32,12 @@ import {
   resolvePickerSelectedFolderId,
 } from "@/lib/folder-display"
 import { FolderAliasLabel } from "@/components/conversations/folder-alias-label"
-import { FolderOptionItem } from "@/components/shared/folder-select"
+import {
+  FolderOptionItem,
+  FolderSheetList,
+} from "@/components/shared/folder-select"
+import { PHONE_SHEET_ROW, PhoneSheet } from "@/components/shared/phone-sheet"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { BranchDropdown } from "@/components/layout/branch-dropdown"
 
 interface ConversationContextBarProps {
@@ -199,7 +204,6 @@ export const ConversationHeaderFolderPicker = memo(
                 ? { retargetTabId: ownTab.id }
                 : {}),
             })
-            toast.success(t("toasts.folderChanged", { name: target.name }))
           } catch (err) {
             console.error(
               "[ConversationHeaderFolderPicker] switch folder failed:",
@@ -219,7 +223,6 @@ export const ConversationHeaderFolderPicker = memo(
                 ? { retargetTabId: ownTab.id }
                 : undefined
             )
-            toast.success(t("toasts.switchedToChatMode"))
           } catch (err) {
             console.error(
               "[ConversationHeaderFolderPicker] switch to chat mode failed:",
@@ -346,7 +349,6 @@ export const ConversationFolderBranchPicker = memo(
               // The surface owns what "switch folder" means for it — a canvas
               // card retargets its own draft rather than opening a tab.
               override.onSelectFolder(target.id, target.path)
-              toast.success(t("toasts.folderChanged", { name: target.name }))
               return
             }
             try {
@@ -365,7 +367,6 @@ export const ConversationFolderBranchPicker = memo(
                   ? { retargetTabId: ownTab!.id }
                   : {}),
               })
-              toast.success(t("toasts.folderChanged", { name: target.name }))
             } catch (err) {
               console.error(
                 "[ConversationFolderBranchPicker] switch folder failed:",
@@ -381,7 +382,6 @@ export const ConversationFolderBranchPicker = memo(
           onSelectChatMode={() => {
             if (override) {
               override.onSelectChatMode()
-              toast.success(t("toasts.switchedToChatMode"))
               return
             }
             try {
@@ -392,7 +392,6 @@ export const ConversationFolderBranchPicker = memo(
                   ? { retargetTabId: ownTab!.id }
                   : undefined
               )
-              toast.success(t("toasts.switchedToChatMode"))
             } catch (err) {
               console.error(
                 "[ConversationFolderBranchPicker] switch to chat mode failed:",
@@ -493,6 +492,8 @@ const FolderPicker = memo(function FolderPicker({
   variant = "chip",
   alias = null,
 }: FolderPickerProps) {
+  const t = useTranslations("Folder.conversationContextBar")
+  const phone = useMobileUi()
   const [open, setOpen] = useState(false)
 
   // Header variant: no icons, `alias [ name ]` inline (matching the sidebar
@@ -552,6 +553,45 @@ const FolderPicker = memo(function FolderPicker({
 
   if (!editable) {
     return trigger
+  }
+
+  if (phone) {
+    return (
+      <PhoneSheet
+        open={open}
+        onOpenChange={setOpen}
+        title={t("folderTitle")}
+        trigger={trigger}
+        column
+      >
+        <FolderSheetList
+          folders={folders}
+          value={isChatMode ? null : currentFolderId}
+          onSelect={(folderId) => {
+            setOpen(false)
+            void onSelect(folderId)
+          }}
+          footer={
+            <button
+              type="button"
+              aria-current={isChatMode ? "true" : undefined}
+              data-decor-part="menuItem"
+              onClick={() => {
+                setOpen(false)
+                onSelectChatMode()
+              }}
+              className={PHONE_SHEET_ROW}
+            >
+              <MessageSquare aria-hidden className="size-4 shrink-0" />
+              <span className="min-w-0 flex-1 truncate font-medium">
+                {labelChatMode}
+              </span>
+              {isChatMode ? <Check className="size-4 shrink-0" /> : null}
+            </button>
+          }
+        />
+      </PhoneSheet>
+    )
   }
 
   return (

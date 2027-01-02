@@ -162,6 +162,18 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::conversations::list_child_conversations),
         )
         .route(
+            "/get_collab_tree",
+            post(handlers::collab::get_collab_tree),
+        )
+        .route(
+            "/get_collab_at_work",
+            post(handlers::collab::get_collab_at_work),
+        )
+        .route(
+            "/stop_collab_agent",
+            post(handlers::collab::stop_collab_agent),
+        )
+        .route(
             "/get_delegation_settings",
             post(handlers::delegation::get_delegation_settings),
         )
@@ -204,6 +216,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route(
             "/set_question_settings",
             post(handlers::question::set_question_settings),
+        )
+        .route(
+            "/list_pending_questions",
+            post(handlers::question::list_pending_questions),
         )
         .route(
             "/get_session_info_settings",
@@ -321,14 +337,6 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::conversations::get_folder_conversation),
         )
         .route(
-            "/get_folder_conversation_turns",
-            post(handlers::conversations::get_folder_conversation_turns),
-        )
-        .route(
-            "/get_folder_conversation_outline",
-            post(handlers::conversations::get_folder_conversation_outline),
-        )
-        .route(
             "/list_opened_tabs",
             post(handlers::conversations::list_opened_tabs),
         )
@@ -393,6 +401,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route(
             "/update_conversation_pinned",
             post(handlers::conversations::update_conversation_pinned),
+        )
+        .route(
+            "/mark_conversation_read",
+            post(handlers::conversations::mark_conversation_read),
         )
         .route(
             "/delete_conversation",
@@ -803,6 +815,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::folders::update_folder_default_agent),
         )
         .route(
+            "/folder_set_source_limits",
+            post(handlers::folders::folder_set_source_limits),
+        )
+        .route(
             "/list_folder_links",
             post(handlers::folder_links::list_folder_links),
         )
@@ -1070,6 +1086,26 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/delete_commit_message_settings",
             post(handlers::commit_message::delete_commit_message_settings),
         )
+        // ─── Voice input ───
+        .route("/voice_get_status", post(handlers::voice::voice_get_status))
+        .route("/voice_get_settings", post(handlers::voice::voice_get_settings))
+        .route("/voice_set_settings", post(handlers::voice::voice_set_settings))
+        .route("/voice_model_download", post(handlers::voice::voice_model_download))
+        .route("/voice_model_cancel", post(handlers::voice::voice_model_cancel))
+        .route("/voice_model_delete", post(handlers::voice::voice_model_delete))
+        .route("/voice_prepare", post(handlers::voice::voice_prepare))
+        .route("/voice_cloud_test", post(handlers::voice::voice_cloud_test))
+        .route("/voice_start", post(handlers::voice::voice_start))
+        .route(
+            "/voice_append",
+            // See `VOICE_APPEND_BODY_LIMIT`.
+            post(handlers::voice::voice_append)
+                .layer(DefaultBodyLimit::max(handlers::voice::VOICE_APPEND_BODY_LIMIT)),
+        )
+        .route("/voice_finish", post(handlers::voice::voice_finish))
+        .route("/voice_polish_prepare", post(handlers::voice::voice_polish_prepare))
+        .route("/voice_polish", post(handlers::voice::voice_polish))
+        .route("/voice_cancel", post(handlers::voice::voice_cancel))
         .route(
             "/work_task_generate_pr_text",
             post(handlers::pr_text::work_task_generate_pr_text),
@@ -1348,8 +1384,12 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route("/harness_prompt", post(handlers::harness::harness_prompt))
         .route("/harness_blob", post(handlers::harness::harness_blob))
         .route("/srn_asset", post(handlers::harness::srn_asset))
-        // ─── SpaceRing account (this Codeg's, both runtimes; refused through a relay) ───
+        // ─── SpaceRing account (this Codeg's, both runtimes; refused through a relay but the summary) ───
         .route("/srn_account", post(handlers::srn_account::srn_account))
+        .route(
+            "/srn_account_summary",
+            post(handlers::srn_account::srn_account_summary),
+        )
         .route(
             "/srn_check_online",
             post(handlers::srn_account::srn_check_online),
@@ -1542,6 +1582,14 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/update_system_terminal_settings",
             post(handlers::system_settings::update_system_terminal_settings),
         )
+        .route(
+            "/get_continue_after_restart",
+            post(handlers::after_restart::get_continue_after_restart),
+        )
+        .route(
+            "/set_continue_after_restart",
+            post(handlers::after_restart::set_continue_after_restart),
+        )
         // ─── Logging ───
         .route(
             "/get_log_settings",
@@ -1565,6 +1613,14 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::acp::acp_env_diagnostics),
         )
         .route("/acp_connect", post(handlers::acp::acp_connect))
+        .route(
+            "/acp_open_connection",
+            post(handlers::acp::acp_open_connection),
+        )
+        .route(
+            "/acp_abandon_connect",
+            post(handlers::acp::acp_abandon_connect),
+        )
         .route("/acp_disconnect", post(handlers::acp::acp_disconnect))
         .route(
             "/acp_touch_connection",
@@ -1616,6 +1672,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::acp::acp_list_connections),
         )
         .route(
+            "/get_inbox_summary",
+            post(handlers::acp::get_inbox_summary),
+        )
+        .route(
             "/acp_get_session_snapshot",
             post(handlers::acp::acp_get_session_snapshot),
         )
@@ -1626,14 +1686,6 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route(
             "/acp_find_connection_for_conversation",
             post(handlers::acp::acp_find_connection_for_conversation),
-        )
-        .route(
-            "/acp_clear_binary_cache",
-            post(handlers::acp::acp_clear_binary_cache),
-        )
-        .route(
-            "/acp_update_agent_preferences",
-            post(handlers::acp::acp_update_agent_preferences),
         )
         .route(
             "/acp_update_agent_env",
@@ -1696,45 +1748,8 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::acp::acp_update_deepseek_provider_routes),
         )
         .route(
-            "/acp_validate_pi_command",
-            post(handlers::acp::acp_validate_pi_command),
-        )
-        .merge(handlers::acp::retired_antigravity_login_routes())
-        .route(
-            "/acp_sync_antigravity_settings",
-            post(handlers::acp::acp_sync_antigravity_settings),
-        )
-        .route(
-            "/acp_antigravity_sign_out",
-            post(handlers::acp::acp_antigravity_sign_out),
-        )
-        .route(
-            "/acp_pi_project_trust_state",
-            post(handlers::acp::acp_pi_project_trust_state),
-        )
-        .route(
-            "/acp_pi_set_project_trust",
-            post(handlers::acp::acp_pi_set_project_trust),
-        )
-        .route(
-            "/acp_pi_acknowledge_project_trust",
-            post(handlers::acp::acp_pi_acknowledge_project_trust),
-        )
-        .route(
             "/acp_cursor_trust_workspace",
             post(handlers::acp::acp_cursor_trust_workspace),
-        )
-        .route(
-            "/acp_pi_list_trust_entries",
-            post(handlers::acp::acp_pi_list_trust_entries),
-        )
-        .route(
-            "/acp_install_pi_binary",
-            post(handlers::acp::acp_install_pi_binary),
-        )
-        .route(
-            "/acp_uninstall_pi_binary",
-            post(handlers::acp::acp_uninstall_pi_binary),
         )
         .route(
             "/acp_download_agent_binary",
@@ -1868,14 +1883,8 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/opencode_remove_plugin",
             post(handlers::acp::opencode_remove_plugin),
         )
-        .route(
-            "/codex_request_device_code",
-            post(handlers::acp::codex_request_device_code),
-        )
-        .route(
-            "/codex_poll_device_code",
-            post(handlers::acp::codex_poll_device_code),
-        )
+        .route("/acp_send_prompt", post(handlers::acp::acp_send_prompt))
+        .route("/acp_prompts_sent", post(handlers::acp::acp_prompts_sent))
         // ─── Experts ───
         .route("/experts_list", post(handlers::experts::experts_list))
         .route(
@@ -2094,6 +2103,39 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/direct_devices_remove_all",
             post(handlers::direct_devices::direct_devices_remove_all),
         )
+        // Pairing by scanning the "Add device" dialog's code: the dialog's
+        // hold on it, and the person's answers to the devices that scanned.
+        .route(
+            "/direct_devices_pairing_start",
+            post(handlers::direct_devices::direct_devices_pairing_start),
+        )
+        .route(
+            "/direct_devices_pairing_cancel",
+            post(handlers::direct_devices::direct_devices_pairing_cancel),
+        )
+        .route(
+            "/direct_devices_list_approvals",
+            post(handlers::direct_devices::direct_devices_list_approvals),
+        )
+        .route(
+            "/direct_devices_decide_approval",
+            post(handlers::direct_devices::direct_devices_decide_approval),
+        )
+        // ─── The Codeg app adding its other way in ───
+        // A phone that came in one way (directly, or through a relay) gets
+        // the other for itself, in the same device group
+        // (`web::device_groups`). `direct-route` is called through a relay,
+        // the one exception to direct access being refused there.
+        .route(
+            "/native/direct-route",
+            post(handlers::native_routes::direct_route),
+        )
+        .route(
+            "/native/relay-route",
+            post(handlers::native_routes::relay_route),
+        )
+        .route("/native/group", post(handlers::native_routes::group))
+        .route("/native/forget", post(handlers::native_routes::forget))
         // ─── Relay access ───
         // Every one is refused when the request itself came in through a
         // relay (`relay_guard::RELAY_FORBIDDEN_ROUTES`).
@@ -2113,6 +2155,18 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route(
             "/relay_measure_srn_regions",
             post(handlers::relay::relay_measure_srn_regions),
+        )
+        .route(
+            "/relay_get_srn_account_auto_approve",
+            post(handlers::relay::relay_get_srn_account_auto_approve),
+        )
+        .route(
+            "/relay_set_srn_account_auto_approve",
+            post(handlers::relay::relay_set_srn_account_auto_approve),
+        )
+        .route(
+            "/relay_set_use_proxy",
+            post(handlers::relay::relay_set_use_proxy),
         )
         .route("/relay_add_own", post(handlers::relay::relay_add_own))
         .route("/relay_update_own", post(handlers::relay::relay_update_own))
@@ -2149,13 +2203,19 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/relay_reset_identity",
             post(handlers::relay::relay_reset_identity),
         )
-        // ─── Web Push to relay-paired devices ───
-        // Only for requests that came in through a relay tunnel: the handlers
-        // answer 403 without the tunnel's device. Not under `relay_*`, which
-        // the tunnel refuses.
+        // ─── Push to paired devices ───
+        // Only for a request from a device: through a relay tunnel, or with
+        // a direct-access device token (the Codeg app's native push); the
+        // handlers answer 403 to anyone else. Web Push (`push_vapid_key`,
+        // `push_subscribe`) is for relay devices alone. Not under `relay_*`,
+        // which the tunnel refuses.
         .route("/push_get_status", post(handlers::push::push_get_status))
         .route("/push_vapid_key", post(handlers::push::push_vapid_key))
         .route("/push_subscribe", post(handlers::push::push_subscribe))
+        .route(
+            "/push_native_subscribe",
+            post(handlers::push::push_native_subscribe),
+        )
         .route("/push_unsubscribe", post(handlers::push::push_unsubscribe))
         .route("/push_settings", post(handlers::push::push_settings))
         .route("/push_test", post(handlers::push::push_test))
@@ -2290,6 +2350,19 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route(
             "/delete_model_provider",
             post(handlers::model_provider::delete_model_provider),
+        )
+        .route(
+            "/model_provider_delete_impact",
+            post(handlers::model_provider::model_provider_delete_impact),
+        )
+        // Relay-forbidden: it answers a key.
+        .route(
+            "/model_provider_reveal_key",
+            post(handlers::model_provider::model_provider_reveal_key),
+        )
+        .route(
+            "/model_provider_test",
+            post(handlers::model_provider::model_provider_test),
         )
         .route(
             "/list_provider_models",
@@ -2834,6 +2907,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::extensions::extensions_set_auto_answer_permissions),
         )
         .route(
+            "/extensions_set_keep_pages_alive",
+            post(handlers::extensions::extensions_set_keep_pages_alive),
+        )
+        .route(
             "/extensions_open_url_origins",
             post(handlers::extensions::extensions_open_url_origins),
         )
@@ -2886,6 +2963,18 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/extensions_timeline_items",
             post(handlers::extensions::extensions_timeline_items),
         )
+        // Agent management: each module brings its routes. None of them is
+        // relay-forbidden (`REACHABLE_ROUTE_MODULES` in `web::relay_guard`).
+        .merge(handlers::sources::routes())
+        .merge(handlers::agent_readiness::routes())
+        .merge(handlers::agent_auth::routes())
+        .merge(handlers::agent_trust::routes())
+        .merge(handlers::conversation_source::routes())
+        .merge(handlers::conversation_search::routes())
+        .merge(handlers::conversation_stop::routes())
+        .merge(handlers::history_transcript::routes())
+        .merge(handlers::onboarding::routes())
+        .merge(handlers::transcript::routes())
         // `codeg-cli` against this runtime with the main token (how CI reaches
         // a remote server); the loopback listener serves the same handlers.
         .merge(crate::cli_run::http::routes(state.cli_runs.clone()))
@@ -2909,6 +2998,15 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/get_system_language_settings",
             post(handlers::system_settings::get_system_language_settings),
         )
+        // The Codeg app pairing over direct access: finding which address
+        // reaches this Codeg, then presenting the scanned pairing code (the
+        // code is the credential) and waiting for the person's answer.
+        // Refused through a relay (`relay_guard::RELAY_FORBIDDEN_ROUTES`).
+        .route(
+            "/direct/pair",
+            get(handlers::direct_devices::direct_pair_probe)
+                .post(handlers::direct_devices::direct_pair),
+        )
         // The CLI's challenge, answered before any token is sent; signed with
         // the main token here (no port: a proxy may hide it).
         .merge(crate::cli_run::http::public_routes(
@@ -2931,7 +3029,7 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         )
         .route(
             "/workspace_download/{ticket}",
-            get(handlers::workspace_files::consume_download_ticket),
+            get(handlers::workspace_files::download_by_ticket),
         )
         .route(
             "/backup_download/{ticket}",
@@ -3101,16 +3199,35 @@ async fn static_cache_control(
     response
 }
 
-async fn health_check() -> impl IntoResponse {
+async fn health_check(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     // Include the running version so the upgrade UI can confirm — using only a
     // local signal — that a restart actually landed on the new version (and
     // wasn't auto-rolled-back by the supervisor) without depending on the
     // remote update manifest.
-    Json(serde_json::json!({
+    //
+    // `nativeContract`: the version of the contract between this computer's
+    // `/mobile` page and the Codeg mobile app, which shows the page in its
+    // WebView (`apps/codeg-mobile`, `codeg_mobile_core::NATIVE_CONTRACT`).
+    // The app refuses a computer that reports none, or a lower one.
+    //
+    // `relayHostId`: this computer's relay identity, when it has one, so the
+    // app can tell that a computer it reaches directly is one it also paired
+    // through a relay (`web::device_groups`). Only callers already let in
+    // see it, and it is no secret to them: the relay pairing link has it.
+    let mut body = serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-    }))
+        "nativeContract": NATIVE_CONTRACT,
+    });
+    if let Some(host_id) = handlers::direct_devices::relay_host_id(&state) {
+        body["relayHostId"] = serde_json::Value::String(host_id);
+    }
+    Json(body)
 }
+
+/// See `health_check`. Raised together with `codeg_mobile_core::NATIVE_CONTRACT`
+/// when the page starts relying on something new from the app.
+const NATIVE_CONTRACT: u32 = 1;
 
 async fn api_not_found(uri: axum::http::Uri) -> impl IntoResponse {
     // A mistyped frame resource URL carries a capability: never logged.
@@ -3147,14 +3264,16 @@ mod tests {
         }
     }
 
-    /// Push serves only requests that came in through a relay tunnel, so the
-    /// tunnel must let it through.
+    /// Push serves requests from devices, those that came in through a
+    /// relay tunnel among them, so the tunnel must let it through. (Direct
+    /// access reaches every route; the handlers tell the devices apart.)
     #[test]
     fn push_routes_are_reachable_through_a_relay() {
         let names = [
             "push_get_status",
             "push_vapid_key",
             "push_subscribe",
+            "push_native_subscribe",
             "push_unsubscribe",
             "push_settings",
             "push_test",
@@ -3180,6 +3299,9 @@ mod tests {
             ("relay", "relay_set_srn_region"),
             ("relay", "relay_refresh_srn_regions"),
             ("relay", "relay_measure_srn_regions"),
+            ("relay", "relay_get_srn_account_auto_approve"),
+            ("relay", "relay_set_srn_account_auto_approve"),
+            ("relay", "relay_set_use_proxy"),
         ];
         assert_routed(&routes);
         for (_, name) in routes {

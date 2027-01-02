@@ -102,6 +102,9 @@ export type OptionRow =
 
 type Vocabulary = ReturnType<typeof useAgentVocabulary>
 
+/** What of a snapshot the rows are made from. */
+type OfferedOptions = Pick<AgentOptionsSnapshot, "modes" | "config_options">
+
 /**
  * The model selector among `rows`, if any: the row the others can hang off
  * (opencode lists `effort` per model). The `model` id wins over the `model`
@@ -140,7 +143,7 @@ export function modelScopeRows(rows: readonly OptionRow[]): OptionRow[] {
  * composer (`message-input.tsx`) and automation config (`agent-config-section.tsx`).
  */
 export function buildOptionRows(
-  snapshot: AgentOptionsSnapshot,
+  snapshot: OfferedOptions,
   vocabulary: Vocabulary
 ): OptionRow[] {
   const modes = snapshot.modes?.available_modes ?? []
@@ -191,7 +194,7 @@ export function buildOptionRows(
 /** {@link buildOptionRows} for a component, localised for `agentType`. */
 export function useOptionRows(
   agentType: AgentType | null,
-  snapshot: AgentOptionsSnapshot | null
+  snapshot: OfferedOptions | null
 ): OptionRow[] | null {
   const vocabulary = useAgentVocabulary(agentType)
   return useMemo(

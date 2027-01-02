@@ -38,6 +38,7 @@ import { cn } from "@/lib/utils"
 import { asVerdict, VerdictChip } from "./acceptance-bits"
 import { splitLine } from "./list-row"
 import { CollapsedText } from "./event-card"
+import { useMatterError } from "./matter-text"
 import type { MessageItem } from "./message-items"
 import { MessageRow } from "./message-row"
 import { CardActions } from "./ignored-actions"
@@ -104,7 +105,7 @@ function NotVerified({ label }: { label: string }) {
   return (
     <span
       data-pa-not-verified
-      className="inline-flex h-5 items-center rounded-full bg-amber-500/15 px-2 font-medium text-amber-700 dark:text-amber-300"
+      className="inline-flex h-5 items-center rounded-4xl bg-amber-500/15 px-2 font-medium text-amber-700 dark:text-amber-300"
     >
       {label}
     </span>
@@ -155,6 +156,7 @@ function HistoryLine({ text }: { text: string }) {
 export function AcceptanceCard({ item }: { item: NoticeItem }) {
   const t = useTranslations("PersonalAgent.acceptance")
   const tn = useTranslations("PersonalAgent.notice")
+  const errorText = useMatterError()
   const botId = useBotId()
   const { dispatchById } = usePersonalAgent()
   const { readOnly } = usePageScope()
@@ -204,7 +206,7 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
     try {
       await personalAgentNoticeAct(noticeId, action, botId)
     } catch (e) {
-      setFailed(e instanceof Error ? e.message : String(e))
+      setFailed(errorText(e))
     } finally {
       setBusy(null)
     }
@@ -299,7 +301,7 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
               <p className="col-span-2 flex">
                 <span
                   data-pa-accepted-unverified
-                  className="inline-flex h-5 items-center rounded-full bg-amber-500/15 px-2 font-medium text-amber-700 dark:text-amber-300"
+                  className="inline-flex h-5 items-center rounded-4xl bg-amber-500/15 px-2 font-medium text-amber-700 dark:text-amber-300"
                 >
                   {t("acceptedUnverified")}
                 </span>
@@ -309,7 +311,7 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
               <p className="col-span-2 flex">
                 <span
                   data-pa-unchecked
-                  className="inline-flex h-5 items-center rounded-full bg-amber-500/15 px-2 font-medium text-amber-700 dark:text-amber-300"
+                  className="inline-flex h-5 items-center rounded-4xl bg-amber-500/15 px-2 font-medium text-amber-700 dark:text-amber-300"
                 >
                   {t("unchecked")}
                 </span>

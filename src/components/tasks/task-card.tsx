@@ -1,6 +1,6 @@
 "use client"
 
-import { useTranslations } from "next-intl"
+import { useLocale, useTranslations } from "next-intl"
 import {
   Bot,
   CalendarClock,
@@ -18,7 +18,9 @@ import { AgentIcon } from "@/components/agent-icon"
 import { BrowserLink } from "@/components/ui/browser-link"
 import { Button } from "@/components/ui/button"
 import { formatRelative } from "@/components/conversations/sidebar-conversation-grouping"
+import { agentPickKind } from "@/lib/agent-pick"
 import { formatScheduleFull, formatScheduleShort } from "@/lib/task-schedule"
+import { resetClock } from "@/lib/usage-limits/format"
 import { cn } from "@/lib/utils"
 import { useFolderForgeProvider } from "@/lib/forge-provider-cache"
 import {
@@ -67,6 +69,62 @@ export function statusLabelKey(status: WorkTask["status"]): StatusLabelKey {
   }
 }
 
+/** What the task's status is called. `status` is that of one put aside to
+ *  handle later, whatever `label` says of it. */
+function useStatusLabel(task: WorkTask): {
+  label: string
+  status: string
+  deferred: boolean
+} {
+  const t = useTranslations("Tasks")
+  // An interrupted failure (restart) reads differently from an agent failure.
+  const status =
+    task.status === "failed" && task.failure_reason === "interrupted"
+      ? t("statusInterrupted")
+      : t(statusLabelKey(task.status))
+  const deferred = isDeferred(task)
+  return { label: deferred ? t("statusDeferred") : status, status, deferred }
+}
+
+/** The status as a word of the row's text, in the chip's color: for the
+ *  phone's list, where every line starts on one edge. */
+export function StatusText({
+  task,
+  className,
+}: {
+  task: WorkTask
+  className?: string
+}) {
+  const { label, status, deferred } = useStatusLabel(task)
+  let tone: string | null = null
+  switch (deferred ? "deferred" : task.status) {
+    case "queued":
+    case "preparing":
+    case "running":
+    case "merging":
+      tone = "text-primary"
+      break
+    case "awaiting_input":
+    case "review":
+      tone = "text-amber-600 dark:text-amber-400"
+      break
+    case "done":
+      tone = "text-emerald-600 dark:text-emerald-400"
+      break
+    case "failed":
+      tone = "text-destructive"
+      break
+  }
+  return (
+    <span
+      className={cn("shrink-0 font-medium", tone, className)}
+      title={deferred ? `${label} · ${status}` : undefined}
+    >
+      {label}
+    </span>
+  )
+}
+
 /**
  * Per-status presentation, so the board reads by shape rather than nine
  * same-looking chips: live statuses are primary-colored spinner text,
@@ -90,21 +148,14 @@ export function StatusChip({
   task: WorkTask
   className?: string
 }) {
-  const t = useTranslations("Tasks")
-  // An interrupted failure (restart) reads differently from an agent failure.
-  const statusLabel =
-    task.status === "failed" && task.failure_reason === "interrupted"
-      ? t("statusInterrupted")
-      : t(statusLabelKey(task.status))
-  const deferred = isDeferred(task)
-  const label = deferred ? t("statusDeferred") : statusLabel
+  const { label, status, deferred } = useStatusLabel(task)
 
   let tone: string
   let icon: React.ReactNode = null
   switch (deferred ? "deferred" : task.status) {
     case "deferred":
       tone =
-        "gap-1 rounded-full bg-muted px-2 py-1 text-[0.625rem] text-muted-foreground"
+        "gap-1 rounded-4xl bg-muted px-2 py-1 text-[0.625rem] text-muted-foreground"
       icon = <Clock className="size-2.5 shrink-0" aria-hidden="true" />
       break
     case "queued":
@@ -119,11 +170,11 @@ export function StatusChip({
     case "awaiting_input":
     case "review":
       tone =
-        "rounded-full border border-amber-500/45 bg-amber-500/5 px-2 py-1 text-[0.625rem] text-amber-600 dark:border-amber-400/40 dark:text-amber-400"
+        "rounded-4xl border border-amber-500/45 bg-amber-500/5 px-2 py-1 text-[0.625rem] text-amber-600 dark:border-amber-400/40 dark:text-amber-400"
       break
     case "done":
       tone =
-        "gap-1 rounded-full bg-emerald-500/10 px-2 py-1 text-[0.625rem] text-emerald-600 dark:text-emerald-400"
+        "gap-1 rounded-4xl bg-emerald-500/10 px-2 py-1 text-[0.625rem] text-emerald-600 dark:text-emerald-400"
       icon = (
         <Check
           className="size-2.5 shrink-0"
@@ -134,11 +185,11 @@ export function StatusChip({
       break
     case "failed":
       tone =
-        "rounded-full bg-destructive/10 px-2 py-1 text-[0.625rem] text-destructive"
+        "rounded-4xl bg-destructive/10 px-2 py-1 text-[0.625rem] text-destructive"
       break
     default:
       tone =
-        "rounded-full bg-muted px-2 py-1 text-[0.625rem] text-muted-foreground"
+        "rounded-4xl bg-muted px-2 py-1 text-[0.625rem] text-muted-foreground"
   }
 
   return (
@@ -149,7 +200,7 @@ export function StatusChip({
         className
       )}
       // A deferred chip keeps what it is deferring in its tooltip.
-      title={deferred ? `${label} · ${statusLabel}` : label}
+      title={deferred ? `${label} · ${status}` : label}
     >
       {icon}
       <span className="truncate">{label}</span>
@@ -210,24 +261,28 @@ export function isLiveStatus(task: WorkTask): boolean {
 }
 
 /**
- * The italic line under a live card: what this generation is doing.
+ * The italic line under a live card: what this generation is doing, and under a
+ * to-do card whose start waits for a connection, until when.
  *
  * The compaction outranks the agent's own last milestone because it is the
  * more recent truth AND the more surprising one — a card that has sat in
  * 准备中 or 合并中 for minutes has no other explanation on screen. A turn
  * held open for its background work outranks the milestone for the same
  * reason: the agent's last word is usually "the tests are still running",
- * and only this says the board is waiting on them. Below both,
+ * and only this says the board is waiting on them. A wait for a usage limit
+ * outranks them all: nothing else goes on until it resets. Below them,
  * `latest_progress` is already scoped to this generation by the backend, so
  * there is nothing here to guard against a previous round's leftovers.
  */
-export function liveNote(
-  task: WorkTask,
-  t: (
-    key: "compactingNote" | "backgroundWaitNote",
-    values?: { count: number }
-  ) => string
-): string | null {
+export function useLiveNote(task: WorkTask, now: number): string | null {
+  const t = useTranslations("Tasks")
+  const locale = useLocale()
+  if (task.limit_wait) {
+    const until = Date.parse(task.limit_wait.until ?? "")
+    return Number.isNaN(until)
+      ? t("limitWaitNoteUntimed")
+      : t("limitWaitNote", { time: resetClock(until, now, locale) })
+  }
   if (!isLiveStatus(task)) return null
   if (task.compacting) return t("compactingNote")
   if (task.background_wait) {
@@ -276,7 +331,7 @@ export function MergeQueuedChip({
       : t("badgeMergeQueued")
   return (
     <span
-      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium leading-none text-amber-600 dark:text-amber-400"
+      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-4xl bg-amber-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium leading-none text-amber-600 dark:text-amber-400"
       title={t("badgeMergeQueuedHint")}
     >
       <GitMerge className="size-2.5 shrink-0" aria-hidden="true" />
@@ -301,7 +356,7 @@ export function PreflightChip({ task }: { task: WorkTask }) {
       className={cn(
         // max-w-full: a long command wraps the chip to its own row in the
         // flex-wrap meta line and then truncates instead of overflowing.
-        "inline-flex min-w-0 max-w-full items-center gap-1 rounded-full px-1.5 py-0.5 text-[0.625rem] font-medium leading-none",
+        "inline-flex min-w-0 max-w-full items-center gap-1 rounded-4xl px-1.5 py-0.5 text-[0.625rem] font-medium leading-none",
         tone
       )}
       title={
@@ -336,7 +391,7 @@ export function WorktreeRemovedChip({ task }: { task: WorkTask }) {
   if (!worktreeWasRemoved(task)) return null
   return (
     <span
-      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium leading-none text-amber-600 dark:text-amber-400"
+      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-4xl bg-amber-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium leading-none text-amber-600 dark:text-amber-400"
       title={t("badgeWorktreeRemoved")}
     >
       <FolderX className="size-2.5 shrink-0" aria-hidden="true" />
@@ -370,7 +425,9 @@ export function TaskAgentMark({
   task: WorkTask
   className?: string
 }) {
-  const agentType = task.agent_type ?? task.config?.agent_type ?? null
+  const pick = task.agent_type ?? task.config?.agent_type ?? null
+  // The mark is the agent's, whichever of its sources the pick names.
+  const agentType = pick ? agentPickKind(pick) : null
   if (!agentType) {
     return (
       <Bot
@@ -385,16 +442,19 @@ export function TaskAgentMark({
 }
 
 /**
- * The planned start of a to-do task. Primary-tinted rather than muted: it is
+ * The start the user planned for a to-do task; one that waits for a connection
+ * has the card's note instead. Primary-tinted rather than muted: it is
  * the one thing on a pending card that says something WILL happen, and it is
  * how a card that looks idle explains itself.
  */
 export function ScheduleChip({ task }: { task: WorkTask }) {
   const t = useTranslations("Tasks")
-  if (task.status !== "todo" || !task.scheduled_at) return null
+  if (task.status !== "todo" || !task.scheduled_at || task.limit_wait) {
+    return null
+  }
   return (
     <span
-      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[0.625rem] font-medium leading-none text-primary"
+      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-4xl bg-primary/10 px-1.5 py-0.5 text-[0.625rem] font-medium leading-none text-primary"
       title={t("scheduleBadge", {
         time: formatScheduleFull(task.scheduled_at),
       })}
@@ -418,7 +478,7 @@ export function PersonalAgentChip({ task }: { task: WorkTask }) {
     : t("badgePersonalAgent")
   return (
     <span
-      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-violet-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium leading-none text-violet-700 dark:text-violet-300"
+      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-4xl bg-violet-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium leading-none text-violet-700 dark:text-violet-300"
       title={label}
     >
       <Sparkles className="size-2.5 shrink-0" aria-hidden="true" />
@@ -442,7 +502,7 @@ export function TaskCard({
 }: TaskCardProps) {
   const t = useTranslations("Tasks")
   const archived = task.archived_at != null
-  const note = liveNote(task, t)
+  const note = useLiveNote(task, now)
 
   const stat =
     task.files_changed != null && task.files_changed > 0 ? (
@@ -551,7 +611,7 @@ export function TaskCard({
         <PreflightChip task={task} />
         <WorktreeRemovedChip task={task} />
         {task.cleanup_state === "failed" ? (
-          <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[0.625rem] text-amber-600 dark:text-amber-400">
+          <span className="rounded-4xl bg-amber-500/10 px-1.5 py-0.5 text-[0.625rem] text-amber-600 dark:text-amber-400">
             {t("badgeCleanupFailed")}
           </span>
         ) : null}
@@ -560,7 +620,7 @@ export function TaskCard({
         {task.status === "canceled" &&
         task.worktree_folder_id != null &&
         task.worktree_missing !== true ? (
-          <span className="rounded-full bg-muted px-1.5 py-0.5 text-[0.625rem]">
+          <span className="rounded-4xl bg-muted px-1.5 py-0.5 text-[0.625rem]">
             {t("badgeWorktreeKept")}
           </span>
         ) : null}
@@ -694,7 +754,7 @@ export function TaskCard({
               type="button"
               size="xs"
               variant="outline"
-              className="min-w-0 shrink @max-[13rem]:size-6 @max-[13rem]:shrink-0 @max-[13rem]:justify-center @max-[13rem]:rounded-full @max-[13rem]:px-0"
+              className="min-w-0 shrink @max-[13rem]:size-6 @max-[13rem]:shrink-0 @max-[13rem]:justify-center @max-[13rem]:rounded-4xl @max-[13rem]:px-0"
               title={companion.hint ?? companion.label}
               aria-label={companion.label}
               onClick={(e) => {
@@ -735,7 +795,7 @@ function CardIconAction({ item }: { item: TaskActionItem }) {
       type="button"
       size="icon-xs"
       variant="outline"
-      className="rounded-full opacity-0 transition-opacity focus-visible:opacity-100 group-focus-within/card:opacity-100 group-hover/card:opacity-100"
+      className="rounded-4xl opacity-0 transition-opacity focus-visible:opacity-100 group-focus-within/card:opacity-100 group-hover/card:opacity-100"
       title={item.hint ?? item.label}
       aria-label={item.label}
       onClick={(e) => {

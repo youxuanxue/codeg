@@ -3,8 +3,8 @@
 // Settings → Remote access: using this computer's Codeg from a phone or
 // another computer. A status card, then the connection methods — SpaceRing's
 // hosted relay, self-hosted relays and direct access, each on its own switch
-// and usable together — then the devices that can reach it, and resetting
-// this computer's identity.
+// and usable together — then the devices that can reach it, and the
+// advanced settings (the proxy to relays, this computer's identity).
 //
 // Where the page is shown:
 // - the desktop app's own windows: everything, editable;
@@ -22,7 +22,7 @@ import { useTranslations } from "next-intl"
 import { ConnectDeviceDialog } from "@/components/remote-access/connect-device-dialog"
 import { useChooseSrnRegionRequests } from "@/components/remote-access/helpers"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { isRelayEmbedded } from "@/lib/relay/embedded"
+import { isReachedThroughRelay } from "@/lib/relay/embedded"
 import {
   hasRemoteAccessUi,
   useDirectAccessClients,
@@ -38,7 +38,7 @@ import { StatusCard } from "./overview-card"
 import { ConfirmDialog, Section } from "./parts"
 import {
   AddOwnRelayRow,
-  IdentitySection,
+  AdvancedSection,
   OwnRelayRow,
   SrnRelayRow,
 } from "./relay-access-card"
@@ -50,7 +50,7 @@ import { useSrnSwitch } from "./use-srn-switch"
 export type RemoteAccessPageMode = DirectAccessMode | "embedded" | "elsewhere"
 
 export function detectRemoteAccessPageMode(): RemoteAccessPageMode {
-  if (isRelayEmbedded()) return "embedded"
+  if (isReachedThroughRelay()) return "embedded"
   if (!hasRemoteAccessUi()) return "elsewhere"
   return isDesktop() ? "desktop" : "served"
 }
@@ -76,7 +76,7 @@ function ManageOnComputer({ mode }: { mode: "embedded" | "elsewhere" }) {
       role="note"
       className="grid min-h-16 grid-cols-[2.25rem_minmax(0,1fr)] items-center gap-x-3 rounded-xl border bg-card px-4 py-3"
     >
-      <span className="grid size-9 place-items-center rounded-[10px] bg-muted text-muted-foreground">
+      <span className="grid size-9 place-items-center rounded-lg bg-muted text-muted-foreground">
         <Laptop className="size-[18px]" aria-hidden="true" />
       </span>
       <div className="min-w-0">
@@ -122,10 +122,12 @@ function RemoteAccessContent({ mode }: { mode: DirectAccessMode }) {
   const anyOn = directOn || srnOn || own.some((link) => link.enabled)
 
   // With SpaceRing on, the region picker's latencies are measured as the
-  // page opens, in the background, so they are there when it is opened.
+  // page opens, in the background, so they are there when it is opened — and
+  // again when relays are reached the other way (through the proxy or not).
+  const useProxy = relayStatus?.useProxy
   useEffect(() => {
     if (srnOn) void measureRegionsQuietly()
-  }, [srnOn])
+  }, [srnOn, useProxy])
   const devicesInUse =
     (relayStatus?.onlineDevices ?? 0) + (directOn ? (directClients ?? 0) : 0)
   const devicesAdded = (devices?.length ?? 0) + (directDevices?.length ?? 0)
@@ -194,7 +196,9 @@ function RemoteAccessContent({ mode }: { mode: DirectAccessMode }) {
         onAdd={() => setConnectOpen(true)}
       />
 
-      {relayStatus?.hostId ? <IdentitySection refresh={refreshRelay} /> : null}
+      {relayStatus ? (
+        <AdvancedSection status={relayStatus} refresh={refreshRelay} />
+      ) : null}
 
       <ConnectDeviceDialog
         open={connectOpen}
